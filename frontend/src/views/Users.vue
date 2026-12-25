@@ -6,6 +6,10 @@
         <p class="page-sub">{{ t('users.sub') }}</p>
       </div>
       <div class="page-head-actions">
+        <t-button variant="outline" :loading="loading" @click="load">
+          <template #icon><t-icon name="refresh" /></template>
+          {{ t('common.refresh') }}
+        </t-button>
         <t-button theme="primary" @click="openDialog()">
           <template #icon><t-icon name="add" /></template>
           {{ t('users.createBtn') }}
@@ -28,7 +32,9 @@
         <t-button theme="primary" @click="search">{{ t('common.search') }}</t-button>
       </div>
 
-      <t-table :data="rows" :columns="columns" row-key="id" :loading="loading" hover>
+        <InlineError v-if="loadError" :message="loadError" @retry="load" />
+      <div v-if="rows.length || !loadError" class="desktop-table">
+      <t-table :data="rows" :columns="columns" row-key="id" :loading="loading" hover size="medium">
         <template #username="{ row }">
           <div class="user-cell">
             <UserAvatar :name="row.display_name || row.username" :size="30" />
@@ -39,7 +45,7 @@
           </div>
         </template>
         <template #email="{ row }">
-          <span v-if="row.email" class="text-secondary">{{ row.email }}</span>
+          <span v-if="row.email" class="text-secondary" :title="row.email">{{ row.email }}</span>
           <span v-else class="muted">-</span>
         </template>
         <template #device_count="{ row }">
@@ -53,15 +59,66 @@
           <StatusDot :status="statusKind(row)" :label="statusLabel(row)" :pulse="false" />
         </template>
         <template #op="{ row }">
-          <t-link theme="primary" @click="openDialog(row)">{{ t('common.edit') }}</t-link>
+          <t-button variant="text" theme="primary" size="small" @click="openDialog(row)">{{ t('common.edit') }}</t-button>
           <t-popconfirm v-if="row.id !== store.user?.id" :content="t('users.deleteConfirm')" @confirm="remove(row)">
-            <t-link theme="danger" class="link-gap">{{ t('common.delete') }}</t-link>
+            <t-button variant="text" theme="danger" size="small">{{ t('common.delete') }}</t-button>
           </t-popconfirm>
         </template>
+        <template #empty>
+          <TableEmpty
+            icon="usergroup"
+            :title="keyword ? t('users.emptyFiltered') : t('users.empty')"
+            :action-text="keyword ? t('common.clearFilter') : t('users.createBtn')"
+            @action="keyword ? clearSearch() : openDialog()"
+          />
+        </template>
       </t-table>
+      </div>
+
+      <div v-if="loading && !rows.length" class="mobile-card-list">
+        <div class="mobile-loading"><t-loading size="small" /><span>{{ t('common.loading') }}</span></div>
+      </div>
+      <div v-else-if="rows.length" class="mobile-card-list">
+        <div v-for="row in rows" :key="row.id" class="mobile-data-card">
+          <div class="user-cell">
+            <UserAvatar :name="row.display_name || row.username" :size="32" />
+            <div class="user-cell-meta">
+              <div class="user-cell-primary">{{ row.display_name || row.username }}</div>
+              <div class="user-cell-sub mono">@{{ row.username }}</div>
+            </div>
+          </div>
+          <div class="mobile-card-meta">
+            <t-tag v-if="row.is_admin" theme="primary" variant="light" size="small">{{ t('common.admin') }}</t-tag>
+            <t-tag v-else theme="default" variant="light" size="small">{{ t('common.user') }}</t-tag>
+            <StatusDot :status="statusKind(row)" :label="statusLabel(row)" :pulse="false" />
+            <t-tag variant="light" size="small" class="num">{{ t('users.deviceUnit', { count: row.device_count ?? 0 }) }}</t-tag>
+          </div>
+          <div v-if="row.email" class="mobile-card-meta">{{ row.email }}</div>
+          <div class="mobile-card-actions">
+            <t-button variant="text" theme="primary" size="small" @click="openDialog(row)">{{ t('common.edit') }}</t-button>
+            <t-popconfirm v-if="row.id !== store.user?.id" :content="t('users.deleteConfirm')" @confirm="remove(row)">
+              <t-button variant="text" theme="danger" size="small">{{ t('common.delete') }}</t-button>
+            </t-popconfirm>
+          </div>
+        </div>
+      </div>
+      <div v-else-if="!loading && !loadError" class="mobile-card-list">
+        <TableEmpty
+          icon="usergroup"
+          :title="keyword ? t('users.emptyFiltered') : t('users.empty')"
+          :action-text="keyword ? t('common.clearFilter') : t('users.createBtn')"
+          @action="keyword ? clearSearch() : openDialog()"
+        />
+      </div>
 
       <div class="card-footer">
-        <t-pagination v-model="page.current" v-model:page-size="page.pageSize" :total="total" @change="load" />
+        <t-pagination
+          v-model="page.current"
+          v-model:page-size="page.pageSize"
+          :total="total"
+          :page-size-options="[10, 20, 50, 100]"
+          @change="load"
+        />
       </div>
     </div>
 
@@ -100,17 +157,20 @@ import { store } from '../store'
 import { t } from '../i18n'
 import StatusDot from '../components/StatusDot.vue'
 import UserAvatar from '../components/UserAvatar.vue'
+import InlineError from '../components/InlineError.vue'
+import TableEmpty from '../components/TableEmpty.vue'
 
 const rows = ref([])
 const total = ref(0)
 const loading = ref(false)
+const loadError = ref('')
 const keyword = ref('')
 const page = reactive({ current: 1, pageSize: 20 })
 
 const columns = computed(() => [
   { colKey: 'username', title: t('users.colAccount'), minWidth: 220 },
-  { colKey: 'email', title: t('users.colEmail'), ellipsis: true },
-  { colKey: 'device_count', title: t('users.colDevices'), width: 110 },
+  { colKey: 'email', title: t('users.colEmail'), ellipsis: true, className: 'col-hide-mobile' },
+  { colKey: 'device_count', title: t('users.colDevices'), width: 110, className: 'col-hide-mobile' },
   { colKey: 'is_admin', title: t('users.colRole'), width: 110 },
   { colKey: 'is_active', title: t('common.status'), width: 112 },
   { colKey: 'op', title: t('common.actions'), width: 132 },
@@ -137,7 +197,9 @@ async function load() {
     const data = await api.users({ current: page.current, pageSize: page.pageSize, keyword: keyword.value })
     rows.value = data.list || []
     total.value = data.total || 0
+    loadError.value = ''
   } catch (e) {
+    loadError.value = e.message || t('common.loadFailed')
     MessagePlugin.error(e.message || t('common.loadFailed'))
   } finally {
     loading.value = false
@@ -147,6 +209,11 @@ async function load() {
 function search() {
   page.current = 1
   load()
+}
+
+function clearSearch() {
+  keyword.value = ''
+  search()
 }
 
 const dialog = ref(false)
@@ -178,7 +245,7 @@ async function save() {
     MessagePlugin.warning(t('users.warnUsername'))
     return
   }
-  if (!form.id && form.password.length < 6) {
+  if ((!form.id && !form.password) || (form.password && form.password.length < 8)) {
     MessagePlugin.warning(t('users.warnPasswordLen'))
     return
   }

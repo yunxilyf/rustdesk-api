@@ -14,7 +14,9 @@ case "$(printf '%s' "${DEBUG:-0}" | tr 'A-Z' 'a-z')" in
         ;;
 esac
 
-mkdir -p /app/db /app/records /app/logs
+mkdir -p /app/db /app/records /app/logs /tmp/rustdesk-api/nginx.d \
+    /tmp/rustdesk-api/nginx-body /tmp/rustdesk-api/nginx-proxy \
+    /tmp/rustdesk-api/nginx-fastcgi /tmp/rustdesk-api/nginx-uwsgi /tmp/rustdesk-api/nginx-scgi
 
 echo "[entrypoint] applying database migrations ..."
 python manage.py migrate --noinput
@@ -31,6 +33,16 @@ if [ "${WEBCLIENT_AUTO_INSTALL:-1}" = "1" ]; then
     if [ -n "$PKG" ]; then
         if [ "${WEBCLIENT_FORCE_UPDATE:-0}" = "1" ] || [ ! -f "$WEBROOT/web/index.html" ]; then
             echo "[entrypoint] installing web client from $PKG -> $WEBROOT/web"
+            # 预构建包来自第三方构建链，解压前拒绝绝对路径、上级目录、符号链接和设备节点。
+            if tar -tzf "$PKG" | grep -Eq '(^/|(^|/)\.\.(/|$)|^[A-Za-z]:)'; then
+                echo "[entrypoint] web client package contains an unsafe path: $PKG" >&2
+                exit 1
+            fi
+            if tar -tvzf "$PKG" | grep -Eq '^[^d-]'; then
+                echo "[entrypoint] web client package contains a link or special file: $PKG" >&2
+                exit 1
+            fi
+            mkdir -p "$WEBROOT"
             TMP="$WEBROOT/.web.new.$$"
             rm -rf "$TMP"
             mkdir -p "$TMP"
@@ -86,12 +98,11 @@ values = {
 }
 for key, value in values.items():
     tpl = tpl.replace(key, value)
-with open("/etc/nginx/conf.d/default.conf", "w", encoding="utf-8") as fh:
+with open("/tmp/rustdesk-api/nginx.d/default.conf", "w", encoding="utf-8") as fh:
     fh.write(tpl)
 PY
-rm -f /etc/nginx/sites-enabled/default
-nginx -t
-nginx
+nginx -t -c /app/deploy/nginx-main.conf
+nginx -c /app/deploy/nginx-main.conf
 echo "[entrypoint] nginx on 0.0.0.0:${APP_PORT}, gunicorn on 127.0.0.1:${API_PORT}"
 
 exec gunicorn rustdesk_server_api.wsgi:application \

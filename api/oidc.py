@@ -16,10 +16,13 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import ipaddress
 import json
 import logging
 import re
 import secrets
+import socket
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -38,6 +41,8 @@ logger = logging.getLogger(__name__)
 DISCOVERY_CACHE_SECONDS = 3600
 LOGIN_TTL_SECONDS = 300
 HTTP_TIMEOUT_SECONDS = 8
+HTTP_MAX_BYTES = 1024 * 1024
+JWT_LEEWAY_SECONDS = 60
 # 客户端轮询时靠这个子串判断“还没完成”，文案不能改。
 PENDING_ERROR = "No authed oidc is found"
 
@@ -72,7 +77,69 @@ def config():
     }
 
 
+def _host_is_loopback(host):
+    return host in ("localhost", "127.0.0.1", "::1")
+
+
+def _check_host(host, allow_loopback=False):
+    """拒绝内网、回环、链路本地与保留地址，避免管理员配置的 issuer 变成 SSRF 入口。"""
+    if not host:
+        raise OidcError("OIDC 地址缺少主机名")
+    if allow_loopback and _host_is_loopback(host):
+        return
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise OidcError("无法解析 OIDC 主机：{}".format(host)) from exc
+    if not infos:
+        raise OidcError("无法解析 OIDC 主机：{}".format(host))
+    for info in infos:
+        address = info[4][0]
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError as exc:
+            raise OidcError("OIDC 主机地址非法：{}".format(address)) from exc
+        if not ip.is_global:
+            raise OidcError("OIDC 地址不允许指向内网或保留地址")
+
+
+def _validate_url(url, resolve=False):
+    """只允许 HTTPS 的绝对地址；调试模式额外允许本机 HTTP。"""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError as exc:
+        raise OidcError("OIDC 地址非法") from exc
+    scheme = (parts.scheme or "").lower()
+    host = parts.hostname or ""
+    if scheme == "https":
+        pass
+    elif scheme == "http" and getattr(settings, "DEBUG", False) and _host_is_loopback(host):
+        pass
+    else:
+        raise OidcError("OIDC 地址必须使用 HTTPS")
+    if parts.username or parts.password:
+        raise OidcError("OIDC 地址不能包含用户名或密码")
+    if not host:
+        raise OidcError("OIDC 地址缺少主机名")
+    if resolve:
+        _check_host(host, allow_loopback=(scheme == "http"))
+
+
+def validate_url(url, resolve=False):
+    """保存配置与运行时共用同一套地址校验，避免前端/文档提示与后端不一致。"""
+    _validate_url(url, resolve=resolve)
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """跟随重定向前重新校验目标，防止公网地址 302 到内网。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_url(newurl, resolve=True)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _http_json(url, data=None, headers=None):
+    _validate_url(url, resolve=True)
     body = None
     request_headers = dict(headers or {})
     if data is not None:
@@ -80,11 +147,17 @@ def _http_json(url, data=None, headers=None):
         request_headers["Content-Type"] = "application/x-www-form-urlencoded"
     request = urllib.request.Request(url, data=body, headers=request_headers, method="POST" if body else "GET")
     try:
-        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
-            raw = response.read().decode("utf-8", "replace")
+        opener = urllib.request.build_opener(_SafeRedirectHandler())
+        with opener.open(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
+            content = response.read(HTTP_MAX_BYTES + 1)
+            if len(content) > HTTP_MAX_BYTES:
+                raise OidcError("OIDC 返回内容过大")
+            raw = content.decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:300]
+        detail = exc.read(1024).decode("utf-8", "replace")[:300]
         raise OidcError("OIDC 请求失败：HTTP {} {}".format(exc.code, detail)) from exc
+    except OidcError:
+        raise
     except Exception as exc:  # noqa: BLE001 - 网络错误统一转成可展示的 OidcError
         raise OidcError("OIDC 请求失败：{}".format(exc)) from exc
     try:
@@ -102,6 +175,10 @@ def discovery(cfg):
     meta = _http_json(cfg["issuer"] + "/.well-known/openid-configuration")
     if not meta.get("authorization_endpoint") or not meta.get("token_endpoint"):
         raise OidcError("OIDC discovery 缺少 authorization_endpoint 或 token_endpoint")
+    for key in ("authorization_endpoint", "token_endpoint", "userinfo_endpoint", "jwks_uri"):
+        endpoint = meta.get(key)
+        if endpoint:
+            _validate_url(endpoint)
     cache.set(cache_key, meta, DISCOVERY_CACHE_SECONDS)
     return meta
 
@@ -130,6 +207,7 @@ def authorization_url(cfg, callback, state, verifier):
         "redirect_uri": callback,
         "scope": cfg["scopes"],
         "state": state,
+        "nonce": state,
         "code_challenge": _pkce_challenge(verifier),
         "code_challenge_method": "S256",
     }
@@ -152,25 +230,137 @@ def exchange_code(cfg, code, callback, verifier):
     return _http_json(meta["token_endpoint"], data=payload)
 
 
-def _id_token_claims(token):
-    """解析 id_token 的 payload；签名已由 TLS + token endpoint 保证，这里只取声明。"""
+def _b64url_decode(value):
+    value += "=" * (-len(value) % 4)
+    return base64.urlsafe_b64decode(value.encode("ascii"))
+
+
+def _jwt_parts(token):
+    parts = token.split(".")
+    if len(parts) != 3:
+        raise OidcError("ID Token 格式非法")
     try:
-        payload = token.split(".")[1]
-        payload += "=" * (-len(payload) % 4)
-        return json.loads(base64.urlsafe_b64decode(payload.encode("ascii")).decode("utf-8"))
-    except Exception:  # noqa: BLE001 - 解析失败按无声明处理
-        return {}
+        header = json.loads(_b64url_decode(parts[0]).decode("utf-8"))
+        claims = json.loads(_b64url_decode(parts[1]).decode("utf-8"))
+        signature = _b64url_decode(parts[2])
+    except Exception as exc:  # noqa: BLE001 - 统一转成 OIDC 错误
+        raise OidcError("ID Token 无法解析") from exc
+    if not isinstance(header, dict) or not isinstance(claims, dict):
+        raise OidcError("ID Token 内容非法")
+    return header, claims, signature
 
 
-def fetch_claims(cfg, tokens):
+def _jwks(cfg, meta):
+    uri = meta.get("jwks_uri")
+    if not uri:
+        raise OidcError("OIDC discovery 缺少 jwks_uri，无法校验 ID Token")
+    _validate_url(uri)
+    cache_key = "oidc:jwks:{}".format(uri)
+    cached = cache.get(cache_key)
+    if cached:
+        return cached
+    data = _http_json(uri)
+    keys = data.get("keys") if isinstance(data, dict) else None
+    if not isinstance(keys, list) or not keys:
+        raise OidcError("OIDC JWKS 为空")
+    cache.set(cache_key, keys, DISCOVERY_CACHE_SECONDS)
+    return keys
+
+
+def _rsa_public_key(jwk):
+    """把 JWK 的 RSA 公钥参数还原成可验签对象。"""
+    if jwk.get("kty") != "RSA":
+        raise OidcError("不支持的 ID Token 签名密钥类型")
+    try:
+        n = int.from_bytes(_b64url_decode(str(jwk["n"])), "big")
+        e = int.from_bytes(_b64url_decode(str(jwk["e"])), "big")
+        from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicNumbers
+
+        return RSAPublicNumbers(e, n).public_key()
+    except Exception as exc:  # noqa: BLE001 - 非法 JWK 一律拒绝
+        raise OidcError("OIDC JWKS 公钥非法") from exc
+
+
+def _verify_id_token(cfg, token, nonce, meta):
+    """校验 ID Token 的签名与标准声明，拒绝仅 base64 解码的伪造声明。"""
+    header, claims, signature = _jwt_parts(token)
+    alg = header.get("alg")
+    if alg not in ("RS256", "RS384", "RS512"):
+        raise OidcError("不支持的 ID Token 签名算法")
+    keys = _jwks(cfg, meta)
+    kid = header.get("kid")
+    candidates = [key for key in keys if isinstance(key, dict) and key.get("kty") == "RSA"]
+    if kid:
+        candidates = [key for key in candidates if key.get("kid") == kid]
+    elif len(candidates) != 1:
+        raise OidcError("ID Token 缺少 kid，无法选择签名密钥")
+    if not candidates:
+        raise OidcError("OIDC JWKS 中找不到匹配的签名密钥")
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import padding
+
+        digest = {"RS256": hashes.SHA256(), "RS384": hashes.SHA384(), "RS512": hashes.SHA512()}[alg]
+        signing_input = ".".join(token.split(".")[:2]).encode("ascii")
+        verified = False
+        for jwk in candidates:
+            try:
+                _rsa_public_key(jwk).verify(signature, signing_input, padding.PKCS1v15(), digest)
+                verified = True
+                break
+            except InvalidSignature:
+                continue
+        if not verified:
+            raise OidcError("ID Token 签名校验失败")
+    except OidcError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 缺少依赖或密钥异常
+        raise OidcError("无法校验 ID Token 签名：{}".format(exc)) from exc
+
+    issuer = (cfg.get("issuer") or "").rstrip("/")
+    if str(claims.get("iss") or "").rstrip("/") != issuer:
+        raise OidcError("ID Token 的 issuer 不匹配")
+    audience = claims.get("aud")
+    audiences = audience if isinstance(audience, list) else [audience]
+    if cfg.get("client_id") not in audiences:
+        raise OidcError("ID Token 的 audience 不匹配")
+    now = int(time.time())
+    try:
+        expires = int(claims.get("exp"))
+    except (TypeError, ValueError) as exc:
+        raise OidcError("ID Token 缺少过期时间") from exc
+    if expires < now - JWT_LEEWAY_SECONDS:
+        raise OidcError("ID Token 已过期")
+    issued = claims.get("iat")
+    if issued is not None:
+        try:
+            if int(issued) > now + JWT_LEEWAY_SECONDS:
+                raise OidcError("ID Token 签发时间非法")
+        except (TypeError, ValueError) as exc:
+            raise OidcError("ID Token 签发时间非法") from exc
+    if nonce is not None and claims.get("nonce") != nonce:
+        raise OidcError("ID Token 的 nonce 不匹配")
+    if not str(claims.get("sub") or "").strip():
+        raise OidcError("ID Token 缺少 sub 声明")
+    return claims
+
+
+def fetch_claims(cfg, tokens, nonce=None):
     meta = discovery(cfg)
     claims = {}
+    id_token = tokens.get("id_token")
+    if id_token:
+        claims.update(_verify_id_token(cfg, id_token, nonce, meta))
     endpoint = meta.get("userinfo_endpoint")
     access_token = tokens.get("access_token") or ""
     if endpoint and access_token:
-        claims.update(_http_json(endpoint, headers={"Authorization": "Bearer {}".format(access_token)}))
-    if not claims.get("sub") and tokens.get("id_token"):
-        claims = {**_id_token_claims(tokens["id_token"]), **claims}
+        userinfo = _http_json(endpoint, headers={"Authorization": "Bearer {}".format(access_token)})
+        if not isinstance(userinfo, dict):
+            raise OidcError("OIDC userinfo 返回内容非法")
+        if claims.get("sub") and userinfo.get("sub") and claims["sub"] != userinfo["sub"]:
+            raise OidcError("OIDC userinfo 与 ID Token 的 sub 不一致")
+        claims.update(userinfo)
     if not claims.get("sub"):
         raise OidcError("OIDC 未返回 sub 声明，无法建立账号")
     return claims

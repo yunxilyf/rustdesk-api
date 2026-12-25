@@ -9,6 +9,7 @@
 - /api/audit/conn/active
 """
 
+import hmac
 import ipaddress
 import json
 import logging
@@ -25,7 +26,7 @@ from django.http import HttpResponse, HttpResponseRedirect, JsonResponse
 from django.utils import timezone
 from django.utils.translation import gettext as _
 
-from . import oauth, oidc, throttle
+from . import oauth, oidc, secret_store, throttle
 from .client_auth import authenticate_client as _auth
 from .models import (
     AddressBook,
@@ -48,6 +49,7 @@ from .tag_colors import normalize_color
 CONSOLE_STATE_COOKIE = "oidc_console_state"
 
 PAGE_SIZE_DEFAULT = 100
+PAGE_SIZE_MAX = 500
 logger = logging.getLogger(__name__)
 
 
@@ -74,11 +76,13 @@ def _platform_from_os(os_name):
     return s
 
 
-def _device_info_map(user):
+def _device_info_map(user, rids=None):
     """rid -> 最近一次 sysinfo 上报的 platform/hostname/username。"""
     devices = RustDesDevice.objects.order_by("rid", "-update_time", "-id")
     if not user.is_admin:
         devices = devices.filter(rid__in=owned_device_ids(user))
+    if rids is not None:
+        devices = devices.filter(rid__in=rids)
     latest = {}
     for d in devices:
         latest.setdefault(d.rid, d)
@@ -144,7 +148,7 @@ def _page_params(request):
         except (TypeError, ValueError):
             return default
 
-    page_size = _int("pageSize", PAGE_SIZE_DEFAULT)
+    page_size = min(_int("pageSize", PAGE_SIZE_DEFAULT), PAGE_SIZE_MAX)
     current = _int("current", 1)
     return current, page_size
 
@@ -575,9 +579,12 @@ def can_manage_device(user, rid, token):
     return uuid == token.uuid
 
 
-def _device_group_names(user):
+def _device_group_names(user, rids=None):
     mapping = {}
-    for m in DeviceGroupPeer.objects.filter(group__owner=user).select_related("group"):
+    qs = DeviceGroupPeer.objects.filter(group__owner=user).select_related("group")
+    if rids is not None:
+        qs = qs.filter(rid__in=rids)
+    for m in qs:
         mapping[m.rid] = m.group.name
     return mapping
 
@@ -607,22 +614,43 @@ def peers(request):
     current, page_size = _page_params(request)
 
     ab_ids = list(_accessible_abs(user).values_list("id", flat=True))
-    raw_rows = list(AddressBookPeer.objects.filter(ab_id__in=ab_ids).select_related("ab__owner").order_by("id"))
-    # 同一设备可能同时出现在个人簿与共享簿里，客户端按设备 ID 展示，这里先去重
-    uniq = {}
-    for p in raw_rows:
-        uniq.setdefault(p.rid, p)
-    rows = list(uniq.values())
-    seen = set(uniq)
-    group_names = _device_group_names(user)
+    # 同一设备可能同时出现在个人簿、共享簿和设备表中。这里只保留 rid 列表用于
+    # 去重和计数，当前页的模型对象在分页后再加载，避免大地址簿整表进内存。
+    seen = set()
+    ordered_rids = []
+    ab_rids = AddressBookPeer.objects.filter(ab_id__in=ab_ids).order_by("id").values_list("rid", flat=True).iterator()
+    for rid in ab_rids:
+        if rid not in seen:
+            seen.add(rid)
+            ordered_rids.append(rid)
+    devices = RustDesDevice.objects.order_by("-update_time")
+    if not user.is_admin:
+        devices = devices.filter(rid__in=owned_device_ids(user))
+    for rid in devices.values_list("rid", flat=True).iterator():
+        if rid not in seen:
+            seen.add(rid)
+            ordered_rids.append(rid)
 
+    total = len(ordered_rids)
+    start = (current - 1) * page_size
+    page_rids = ordered_rids[start : start + page_size]
+    if not page_rids:
+        return JsonResponse({"total": total, "data": []})
+
+    page_peers = {}
+    for peer in (
+        AddressBookPeer.objects.filter(ab_id__in=ab_ids, rid__in=page_rids).select_related("ab__owner").order_by("id")
+    ):
+        page_peers.setdefault(peer.rid, peer)
+
+    group_names = _device_group_names(user, page_rids)
     # rid -> API 账号名（客户端按 loginName 归属设备）
     owner_by_rid = {}
-    for p in raw_rows:
-        owner = p.ab.owner
+    for peer in page_peers.values():
+        owner = peer.ab.owner
         if owner is not None:
-            owner_by_rid.setdefault(p.rid, owner.username)
-    bindings = RustDeskPeer.objects.all()
+            owner_by_rid.setdefault(peer.rid, owner.username)
+    bindings = RustDeskPeer.objects.filter(rid__in=page_rids)
     if user.is_admin:
         uid_names = {str(u.id): u.username for u in UserProfile.objects.all()}
     else:
@@ -632,15 +660,20 @@ def peers(request):
         if rid not in owner_by_rid and uid in uid_names:
             owner_by_rid[rid] = uid_names[uid]
 
-    dev_info = _device_info_map(user)
-    data = [_peer_payload(p, group_names, owner_by_rid.get(p.rid, ""), dev_info) for p in rows]
-    devices = RustDesDevice.objects.order_by("-update_time")
-    if not user.is_admin:
-        devices = devices.filter(rid__in=owned_device_ids(user))
-    for dev in devices:
-        if dev.rid in seen:
+    dev_info = _device_info_map(user, page_rids)
+    page_devices = {}
+    for dev in RustDesDevice.objects.filter(rid__in=page_rids).order_by("rid", "-update_time", "-id"):
+        page_devices.setdefault(dev.rid, dev)
+
+    data = []
+    for rid in page_rids:
+        peer = page_peers.get(rid)
+        if peer is not None:
+            data.append(_peer_payload(peer, group_names, owner_by_rid.get(rid, ""), dev_info))
             continue
-        seen.add(dev.rid)
+        dev = page_devices.get(rid)
+        if dev is None:
+            continue
         data.append(
             {
                 "id": dev.rid,
@@ -664,10 +697,7 @@ def peers(request):
                 "tags": [],
             }
         )
-
-    total = len(data)
-    start = (current - 1) * page_size
-    return JsonResponse({"total": total, "data": data[start : start + page_size]})
+    return JsonResponse({"total": total, "data": data})
 
 
 def peers_online(request):
@@ -776,7 +806,8 @@ def devices_cli(request):
     if not rid:
         return JsonResponse({"error": "missing id"}, status=400)
     rename = data.get("device_name") or data.get("device_username")
-    if rename and not can_manage_device(user, rid, token):
+    # 地址簿、分组和改名都会改变设备归属关系，必须先通过统一的设备管理权限校验。
+    if not can_manage_device(user, rid, token):
         return JsonResponse({"error": _("没有修改该设备的权限")}, status=403)
 
     owner = user
@@ -889,6 +920,8 @@ def oidc_auth(request):
     """POST /api/oidc/auth -> {code, url}；code 供客户端轮询。"""
     if request.method != "POST":
         return JsonResponse({"error": _("请求方式错误！")})
+    if not getattr(settings, "OIDC_CLIENT_FLOW", False):
+        return JsonResponse({"error": _("客户端第三方登录未启用，请使用控制台登录或其他登录方式。")})
     limit = getattr(settings, "OIDC_MAX_PER_HOUR", 60)
     if throttle.too_many("oidc", request, limit, 3600):
         return JsonResponse({"error": _("请求过于频繁，请稍后再试。")}, status=429)
@@ -932,16 +965,24 @@ def oidc_auth_query(request):
     """GET /api/oidc/auth-query -> 未完成时返回客户端识别的固定错误。"""
     if request.method != "GET":
         return JsonResponse({"error": _("请求方式错误！")})
+    if not getattr(settings, "OIDC_CLIENT_FLOW", False):
+        return JsonResponse({"error": oidc.PENDING_ERROR})
     state = request.GET.get("code", "")
     rid = request.GET.get("id", "")
     row = OidcLogin.objects.filter(state=state).first() if state else None
-    if row is None or (row.rid and rid and row.rid != rid):
+    if row is None or not rid or row.rid != rid:
         return JsonResponse({"error": oidc.PENDING_ERROR})
     if row.completed_at is None or not row.access_token:
         if (timezone.now() - row.created_at).total_seconds() > oidc.LOGIN_TTL_SECONDS:
             row.delete()
         return JsonResponse({"error": oidc.PENDING_ERROR})
-    token = RustDeskToken.objects.filter(access_token=row.access_token).first()
+    try:
+        access_token = secret_store.decrypt_secret(row.access_token)
+    except secret_store.SecretStoreError:
+        logger.warning("OIDC login token cannot be decrypted")
+        row.delete()
+        return JsonResponse({"error": oidc.PENDING_ERROR})
+    token = RustDeskToken.objects.filter(access_token=access_token).first()
     user = row.user
     if token is None or user is None or (token.expires_at and token.expires_at <= timezone.now()):
         row.delete()
@@ -1011,7 +1052,7 @@ def oidc_callback(request):
     state = request.GET.get("state", "")
     code = request.GET.get("code", "")
     row = OidcLogin.objects.filter(state=state).first() if state else None
-    if row is None:
+    if row is None or not hmac.compare_digest(row.state.encode("utf-8"), state.encode("utf-8")):
         return oidc.render_page("登录失败", "登录请求不存在或已过期，请重新发起登录。", 400)
     if (timezone.now() - row.created_at).total_seconds() > oidc.LOGIN_TTL_SECONDS:
         row.delete()
@@ -1027,7 +1068,11 @@ def oidc_callback(request):
         row.delete()
         return oidc.render_page("登录失败", "该登录方式已被删除或停用，请重新发起登录。", 400)
     is_console = row.flow == OidcLogin.FLOW_CONSOLE
-    if is_console and request.COOKIES.get(CONSOLE_STATE_COOKIE, "") != state:
+    if not is_console and not getattr(settings, "OIDC_CLIENT_FLOW", False):
+        row.delete()
+        return oidc.render_page("登录失败", "客户端第三方登录未启用，请使用控制台登录或其他登录方式。", 403)
+    cookie_state = request.COOKIES.get(CONSOLE_STATE_COOKIE, "")
+    if is_console and not hmac.compare_digest(cookie_state.encode("utf-8"), state.encode("utf-8")):
         row.delete()
         return oidc.render_page("登录失败", "登录请求与当前浏览器不匹配，请重新发起登录。", 400)
     try:
@@ -1057,7 +1102,7 @@ def oidc_callback(request):
         response.delete_cookie(CONSOLE_STATE_COOKIE, path="/")
         return response
     row.completed_at = timezone.now()
-    row.access_token = token.access_token
+    row.access_token = secret_store.encrypt_secret(token.access_token)
     row.user = user
     row.save(update_fields=["completed_at", "access_token", "user"])
     return oidc.render_page("登录成功", "已完成认证，请返回 RustDesk 客户端。")

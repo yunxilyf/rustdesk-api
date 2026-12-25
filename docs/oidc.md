@@ -44,7 +44,7 @@ https://<你的 API 域名>/api/oidc/callback
 | 标识（op） | 服务端内部标识，1–32 字符（字母、数字、下划线、短横线），不可重复；保存后不可修改（它参与账号绑定，改标识等于换一个登录方式） |
 | 按钮名称 | 客户端登录页显示的按钮文字，默认为标识 |
 | 排序 | 数字，小的排前面 |
-| Issuer | 仅 `oidc` 必填，必须是 http(s) URL，末尾不带 `/` |
+| Issuer | 仅 `oidc`（及 `google`）必填，必须是 HTTPS URL，末尾不带 `/`；仅 `DEBUG=1` 时允许本机 `http://localhost/127.0.0.1/[::1]` 调试 |
 | Client ID | 提供方分配的客户端 ID |
 | Client Secret | 提供方分配的密钥；已保存时留空表示不修改 |
 | Scopes | 可选，留空用默认值 |
@@ -118,9 +118,16 @@ OIDC_SCOPES=openid profile email
 
 ## 4. 安全说明
 
-- 登录方式配置仅管理员可读写；`client_secret` 保存在数据库（明文），请限制数据库与备份的访问权限；
-  更严格的环境建议只用环境变量配置，不在控制台填写 secret；
+- 登录方式配置仅管理员可读写；`client_secret` 与 OIDC 令牌在数据库以 Fernet 密文保存，管理后台不回显密钥，
+  主密钥由 `SECRET_ENCRYPTION_KEY`（未设置时由 `SECRET_KEY` 派生）提供；更换任一密钥后需重新录入第三方登录密钥；
+- 服务端发现文档、令牌端点和 JWKS 只允许 HTTPS，并校验解析后的目标为公网地址、重定向逐跳检查，避免 SSRF；
+  OIDC `id_token` 使用提供方 JWKS 校验 RS256/384/512 签名以及 `iss`、`aud`、`exp`、`iat`、`nonce`、`sub`，
+  userinfo 返回的 `sub` 必须与 `id_token` 一致；
 - `POST /api/oidc/auth` 有按 IP 的每小时限流（`OIDC_MAX_PER_HOUR`，默认 60）；登录 state 5 分钟过期且一次性使用；
+- **客户端轮询式第三方登录默认关闭**（`OIDC_CLIENT_FLOW=0`）：官方客户端拿到的 `state` 同时就是轮询凭据，
+  服务端无法证明轮询方就是完成登录的浏览器；若登录链接被转发，发起人可能在他人完成登录后取走令牌。
+  控制台网页登录使用 HttpOnly 绑定 cookie 的流程，不受此开关影响。只有评估并接受该风险后才设置
+  `OIDC_CLIENT_FLOW=1`；开启后应限制来源 IP、使用 HTTPS，并监控登录异常。
 - 使用 PKCE（S256）+ state（GitHub 分支只用 state，GitHub 不支持 PKCE）；
 - 生产必须使用 HTTPS；回调地址必须与提供方登记值完全一致；
 - 邮箱归属未经提供方确认时不会关联本地账号；已停用账号无法通过第三方登录；

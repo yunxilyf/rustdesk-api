@@ -6,6 +6,13 @@ WEBROOT="${1:-/opt/rustdesk-api/webroot}"
 PKG="${2:-$(cd "$(dirname "$0")" && pwd)/web/rustdesk-web-1.5.3.tar.gz}"
 
 [[ -f "$PKG" ]] || { echo "找不到安装包：$PKG" >&2; exit 1; }
+# 预构建包来自第三方构建链，解压前拒绝绝对路径、上级目录、符号链接和设备节点。
+if tar -tzf "$PKG" | grep -Eq '(^/|(^|/)\.\.(/|$)|^[A-Za-z]:)'; then
+  echo "安装包包含不安全的路径：$PKG" >&2; exit 1
+fi
+if tar -tvzf "$PKG" | grep -Eq '^[^d-]'; then
+  echo "安装包包含链接或特殊文件：$PKG" >&2; exit 1
+fi
 mkdir -p "$WEBROOT"
 
 if [[ -d "$WEBROOT/web" ]]; then

@@ -61,7 +61,7 @@
 - 如果外层还有宿主 nginx / 宝塔做 HTTPS，照常反代到 `21114` 即可，不需要再为 `/web/` 单独写静态站点配置（容器内 nginx 已处理）；
 - 不想自动安装可设 `WEBCLIENT_AUTO_INSTALL=0`，再按上一节手工安装。
 
-如果不用 compose、直接 `docker run`，挂载 `-v /opt/rustdesk-api/webroot:/app/webroot`，设置 `SECRET_KEY`，并用 `-e HBBS_WS=<宿主机IP>:21118 -e HBBR_WS=<宿主机IP>:21119` 指向 hbbs/hbbr 即可。
+如果不用 compose、直接 `docker run`，挂载 `-v /opt/rustdesk-api/webroot:/app/webroot`（Linux 宿主机先 `chown -R 10001:10001 /opt/rustdesk-api/webroot`），设置 `SECRET_KEY`，并用 `-e HBBS_WS=<宿主机IP>:21118 -e HBBR_WS=<宿主机IP>:21119` 指向 hbbs/hbbr 即可。
 
 ## 免安装包（Windows / Linux）
 

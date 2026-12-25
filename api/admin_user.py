@@ -1,3 +1,5 @@
+from urllib.parse import unquote
+
 from django import forms
 from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
@@ -118,6 +120,46 @@ class UserAdmin(BaseUserAdmin):
     search_fields = ("username",)
     ordering = ("username",)
     filter_horizontal = ()
+
+    @staticmethod
+    def _revoke_tokens(user_ids):
+        ids = [str(uid) for uid in user_ids]
+        if ids:
+            models.RustDeskToken.objects.filter(uid__in=ids).delete()
+
+    def save_model(self, request, obj, form, change):
+        was_active = None
+        if change and obj.pk is not None:
+            was_active = models.UserProfile.objects.filter(pk=obj.pk).values_list("is_active", flat=True).first()
+        super().save_model(request, obj, form, change)
+        if was_active and not obj.is_active:
+            self._revoke_tokens([obj.pk])
+
+    def delete_model(self, request, obj):
+        self._revoke_tokens([obj.pk])
+        super().delete_model(request, obj)
+
+    def delete_queryset(self, request, queryset):
+        self._revoke_tokens(queryset.values_list("pk", flat=True))
+        super().delete_queryset(request, queryset)
+
+    def user_change_password(self, request, id, form_url=""):
+        """后台改密后撤销该账号已签发的客户端令牌，避免旧会话继续访问。"""
+        user = self.get_object(request, unquote(id))
+        old_password = (
+            models.UserProfile.objects.filter(pk=user.pk).values_list("password", flat=True).first()
+            if user is not None
+            else None
+        )
+        response = super().user_change_password(request, id, form_url)
+        new_password = (
+            models.UserProfile.objects.filter(pk=user.pk).values_list("password", flat=True).first()
+            if user is not None
+            else None
+        )
+        if old_password is not None and new_password is not None and new_password != old_password:
+            self._revoke_tokens([user.pk])
+        return response
 
 
 admin.site.register(models.UserProfile, UserAdmin)

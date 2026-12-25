@@ -35,10 +35,12 @@ hbbs / hbbr 是二进制协议和 WebSocket 服务，**不提供 HTTP API**，�
 | POST | `/api/login` | `username,password,id,uuid,autoLogin,type,verificationCode?,tfaCode?,secret?,deviceInfo` | `{access_token,type:"access_token",user:{name,display_name,avatar,email,note,verifier,status,is_admin}}` |
 | POST | `/api/logout` | Bearer，`{id,uuid}` | 任意 JSON（客户端忽略正文）；当退出的令牌绑定当前浏览器控制台会话（Web 客户端）时，会同步退出控制台 Session |
 | POST | `/api/currentUser` | Bearer，`{id,uuid}` | 顶层 User 对象（`name` 必需）；400/401 清空本地登录 |
-| GET | `/api/login-options` | 无认证 | **JSON 字符串数组**；没有启用的第三方登录时返回 `[]`；否则首项为 `common-oidc/<json>`（完整按钮列表 `[{"name":"<按钮名称>"}, ...]`），其后每个 `oidc/<op>` 兼容旧客户端 |
+| GET | `/api/login-options` | 无认证 | **JSON 字符串数组**；`OIDC_CLIENT_FLOW=0`（默认）或没有启用的第三方登录时返回 `[]`；显式开启客户端第三方登录后首项为 `common-oidc/<json>`（完整按钮列表 `[{"name":"<按钮名称>"}, ...]`），其后每个 `oidc/<op>` 兼容旧客户端 |
 | HEAD | `/api/login-options` | 无认证 | 仅用于 TLS 连通性探测 |
-| POST | `/api/oidc/auth` | `{op,id,uuid,deviceInfo,apiDomain}` | `{code,url}`；`op` 为按钮名称或提供方标识，`code` 为待轮询的 state，`url` 为提供方授权地址（OIDC/Google 含 PKCE）。未配置/未知 op/配置不全时返回 200 + `{error}` |
-| GET | `/api/oidc/auth-query?code&id&uuid` | 无认证 | 未完成时 `{"error":"No authed oidc is found"}`（客户端靠该子串继续轮询）；成功后返回 AuthBody `{access_token,type,user{...info:{}}}`，且只可领取一次 |
+| POST | `/api/oidc/auth` | `{op,id,uuid,deviceInfo,apiDomain}` | `{code,url}`；`op` 为按钮名称或提供方标识，`code` 为待轮询的 state，`url` 为提供方授权地址（OIDC/Google 含 PKCE）。未配置/未知 op/配置不全/客户端流程关闭时返回 200 + `{error}` |
+| GET | `/api/oidc/auth-query?code&id&uuid` | 无认证 | 未完成或客户端流程关闭时 `{"error":"No authed oidc is found"}`（客户端靠该子串继续轮询）；成功后返回 AuthBody `{access_token,type,user{...info:{}}}`，且只可领取一次 |
+
+匿名入口保护：`/api/sysinfo`（`SYSTEMINFO_RATE_LIMIT`，默认 300/分钟）、`/api/heartbeat`（`HEARTBEAT_RATE_LIMIT`，默认 600/分钟）、`/api/audit*`（`AUDIT_RATE_LIMIT`，默认 300/分钟）和 `/api/oidc/auth*`（`OIDC_MAX_PER_HOUR`，默认 60/小时）按来源 IP 限流。超限统一返回 HTTP 429：`/api/sysinfo` 为纯文本 `TOO_MANY_REQUESTS`，其余为 `{"error":"..."}`；429 不适用上面的 200 错误约定。上限设为 `0` 可关闭对应限流。
 
 **Token 生命周期**：`access_token` 默认 30 天（`TOKEN_TTL_SECONDS`），服务端记在 `expires_at`；过期后访问受保护接口一律 401。旧库中 `expires_at IS NULL` 的 token 会在首次使用时补写有效期（平滑升级），不会永久有效；在线客户端的心跳在剩余不足 24 小时（`HEARTBEAT_TOKEN_REFRESH_SECONDS`）时自动续满，因此正常使用的客户端不会掉登录，只有连续离线超过 30 天才需要重新登录。
 

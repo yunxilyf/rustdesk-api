@@ -45,7 +45,7 @@ GitHub Releases 提供 PyInstaller 免安装包（目录形式，内含可执行
 
 - 数据目录：可执行文件旁的 `data/`（`db/db.sqlite3`、`records/`、`logs/`），可用 `DATA_DIR` 覆盖。
 - 首次启动自动生成 `data/secret_key`；默认监听 `0.0.0.0:21114`，可用 `PORT` 覆盖。
-- 默认 `ALLOWED_HOSTS=*`，可通过同目录 `.env` 收紧；修改配置参考[配置](#3-配置)。
+- 默认只允许本机、启动时探测到的局域网 IP 与本机主机名；对外提供服务时在 `.env` 的 `ALLOWED_HOSTS` 中显式填写域名或公网 IP，修改配置参考[配置](#3-配置)。
 - 升级：替换可执行文件，保留 `data/`，启动时自动迁移。
 - 构建：打 `v*` tag 触发 `.github/workflows/standalone.yml`；也可在 Actions 页面手动运行。
 
@@ -65,10 +65,12 @@ python -c "import secrets;print('SECRET_KEY='+secrets.token_urlsafe(50))"
 |---|---|---|
 | `DEBUG` | `0` | 关闭调试，避免泄露堆栈 |
 | `SECRET_KEY` | 至少 50 个随机字符 | `DEBUG=0` 时启动必填，缺失或使用旧默认值会直接拒绝启动 |
+| `SECRET_ENCRYPTION_KEY` | 独立随机长串 | 可选：加密数据库中的 OAuth/OIDC 客户端密钥与 OIDC 令牌；不填由 `SECRET_KEY` 派生。升级前确定；新增独立的该值或更换它/`SECRET_KEY` 都会使既有密文失效，需要重新录入第三方登录密钥 |
 | `ALLOWED_HOSTS` | `rd.example.com,127.0.0.1` | 允许的域名与本机健康探测地址 |
 | `CSRF_TRUSTED_ORIGINS` | `https://rd.example.com` | 控制台/后台的来源 |
 | `HTTPS` | `1` | 开启 Secure Cookie、HSTS、SSL 跳转 |
-| `BEHIND_PROXY` | `1` | 信任外层 nginx 的 `X-Forwarded-Proto` 与 `X-Forwarded-For`（限流与健康检查按可信代理跳数取真实客户端 IP） |
+| `BEHIND_PROXY` | `1` | 信任外层 nginx 的 `X-Forwarded-Proto`；只有直连地址属于 `TRUSTED_PROXY_CIDRS` 时才采信 `X-Forwarded-For` |
+| `TRUSTED_PROXY_CIDRS` | 留空（默认本机/私网） | 可选：允许提供 `X-Forwarded-For` 的反向代理网段，逗号分隔 CIDR；公网直连时不要扩大此范围 |
 | `TRUSTED_PROXY_COUNT` | 留空 | 可选：多层代理（如 CDN + nginx）时显式指定可信代理跳数；留空自动推导 |
 | `ID_SERVER` | 留空或域名 | 网页远控信令服务器；Docker 内置 nginx 下留空自动按请求地址推导（纯 IP/非默认端口走同源 `ws(s)://<host>/ws/id`） |
 | `RELAY_SERVER` | 留空 | 网页远控中继服务器；通常留空由 hbbs 下发 |
@@ -83,7 +85,10 @@ python -c "import secrets;print('SECRET_KEY='+secrets.token_urlsafe(50))"
 | `ALLOW_REGISTRATION` | `0` | 关闭自助注册，由管理员建号 |
 | `WEB_SETUP_TOKEN` | 留空 | 如需网页初始化，单独生成至少 32 字符的随机密钥，完成后清除 |
 | `LOGIN_MAX_ATTEMPTS` | `8` | 窗口内失败次数上限 |
+| `LOGIN_IP_MAX_ATTEMPTS` | `30` | 同一 IP 对登录/注册接口的总失败上限（防撞库；Redis/数据库缓存下跨进程生效） |
 | `LOGIN_LOCK_SECONDS` | `300` | 锁定时长（秒） |
+| `SYSTEMINFO_RATE_LIMIT` / `HEARTBEAT_RATE_LIMIT` / `AUDIT_RATE_LIMIT` | `300` / `600` / `300` | 匿名接口每 IP 每分钟上限；0 表示关闭 |
+| `OIDC_CLIENT_FLOW` | `0` | 是否启用客户端轮询式第三方登录；默认关闭以免登录 state 被转发后由他人取走令牌，控制台网页第三方登录不受影响 |
 | `TOKEN_TTL_SECONDS` | `2592000` | 客户端令牌有效期（30 天）；有效令牌随认证请求续期 |
 | `REGISTER_MAX_PER_HOUR` | `10` | 每个 IP 每小时注册上限（开启注册时生效） |
 | `SETUP_MAX_PER_HOUR` | `10` | 每个 IP 每小时初始化尝试上限 |
@@ -154,9 +159,9 @@ WantedBy=multi-user.target
 
 容器方式见根目录 README。镜像内置 nginx，`21114` 一个端口同时提供 API、控制台、静态文件和网页远控；外部访问仍建议由宿主机 HTTPS 反向代理转发。
 
-镜像默认以 root 运行，bind mount 的 `data/` 目录无需额外 `chown`。如果你自行在编排里改为非 root 用户，需要先把 `data/` 交给对应的 uid，否则迁移会因无写权限失败。
-
 用本仓库 `Dockerfile` 构建的镜像已内置 nginx 和网页远控预构建包（`deploy/web/rustdesk-web-1.5.3.tar.gz`）：`entrypoint.sh` 首次启动解压到 `/app/webroot`，容器内 nginx 直接用 `21114` 提供 `/console/`、`/web/`、`/api/` 与 `/ws/*`，并通过 `auth_request /_web_auth` 校验控制台会话（共享登录、双向退出与实时断连）。宿主机只需要把 `21114` 反代到 443，不必再单独配置 `/web/` 静态站点。`HBBS_WS`/`HBBR_WS` 指向 hbbs/hbbr（compose 默认 `host.docker.internal:21118/21119`）。升级网页包时设 `WEBCLIENT_FORCE_UPDATE=1` 重启一次；详细配置见 [webclient.md](webclient.md)。
+
+容器中的 nginx、Django 与 gunicorn 均以非 root 用户 `app`（UID/GID 10001）运行。挂载到 `/app/db`、`/app/records`、`/app/logs`、`/app/webroot` 的宿主机目录需允许 UID 10001 写入（例如 `chown -R 10001:10001 data webroot`）；如果使用外部数据库则无需挂载 `/app/db`。内置 nginx 只允许与 `Host` 同源的浏览器 WebSocket Upgrade 访问 `/ws/id` 与 `/ws/relay`，并对每 IP 的 API 请求和并发连接做基础限流；更严格的边缘限流建议在宿主机反代或防火墙配置。
 
 设备重装或系统重装后 UUID 会变化。所有已登记设备更换 UUID 都需要管理员确认，普通后台上报不会直接改写身份：
 
@@ -218,7 +223,7 @@ server {
 ```bash
 # 公网只返回 {"status":"ok"}；本机或带 HEALTH_TOKEN 才返回版本/数据库/缓存详情
 curl -fsS https://rd.example.com/api/health
-# {"status":"ok","version":"v1.2.0","database":"ok","cache":"ok",
+# {"status":"ok","version":"v1.2.1","database":"ok","cache":"ok",
 #  "cache_backend":"redis","debug":false}
 ```
 
@@ -277,7 +282,8 @@ curl -fsS https://rd.example.com/api/health
 
 ## 11. 多进程 / 多实例注意事项
 
-- 登录节流依赖缓存：LocMem 只在单进程内有效，**gunicorn 多 worker 必须配 Redis**，
+- 登录与匿名接口节流依赖缓存：LocMem 只在单进程内有效，**gunicorn 多 worker 必须配置共享缓存**：
+  使用 `CACHE_BACKEND=db`（默认，零额外依赖）或 `CACHE_URL=redis://...`（推荐高并发场景），
   否则每个 worker 各算各的，等于没有节流。
 - SQLite 只适合单机单写者；高并发或需要多实例时切 MySQL。
 - 录像写入本地磁盘，多实例部署需要共享存储（NFS/对象存储）或按设备固定路由。

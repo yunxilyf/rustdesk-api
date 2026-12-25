@@ -103,6 +103,8 @@ class OauthProviderAdmin(admin.ModelAdmin):
     list_filter = ("oauth_type", "enabled")
     search_fields = ("op", "name", "client_id")
     ordering = ("sort", "id")
+    # 密钥不进入 admin 表单/页面，避免被浏览器渲染成明文；修改密钥统一走控制台。
+    exclude = ("client_secret",)
 
 
 @admin.register(UserOauth)

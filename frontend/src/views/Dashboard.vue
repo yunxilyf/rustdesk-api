@@ -6,22 +6,26 @@
         <p class="page-sub">{{ t('dashboard.sub') }}</p>
       </div>
       <div class="page-head-actions">
-        <t-button variant="outline" :loading="loading" @click="load">
+        <t-button variant="outline" :loading="loadingAny" @click="load">
           <template #icon><t-icon name="refresh" /></template>
           {{ t('common.refresh') }}
         </t-button>
       </div>
     </div>
 
-    <div class="stat-grid">
+    <InlineError v-if="statsError" :message="statsError" @retry="loadStats" />
+
+    <div v-if="!statsError || stats" class="stat-grid">
       <div
         v-for="card in cards"
         :key="card.key"
         class="stat-card"
         role="button"
         tabindex="0"
+        :aria-label="`${card.label}: ${card.value}${card.hint ? ' ' + card.hint : ''}`"
         @click="$router.push(card.to)"
         @keydown.enter="$router.push(card.to)"
+        @keydown.space.prevent="$router.push(card.to)"
       >
         <div>
           <div class="stat-card-top">
@@ -30,7 +34,7 @@
               <t-icon :name="card.icon" size="18px" />
             </span>
           </div>
-          <div class="stat-value">{{ card.value }}</div>
+          <div class="stat-value">{{ loadingStats && card.value === '-' ? '…' : card.value }}</div>
         </div>
 
         <div v-if="card.ratio !== null" class="stat-progress">
@@ -56,10 +60,22 @@
             <h3 class="panel-title">{{ t('dashboard.recentConnTitle') }}</h3>
             <div class="panel-sub">{{ t('dashboard.recentConnSub') }}</div>
           </div>
-          <t-link theme="primary" @click="$router.push('/conn-logs')">{{ t('common.viewAll') }}</t-link>
+          <t-button variant="text" theme="primary" size="small" @click="$router.push('/conn-logs')">
+            {{ t('common.viewAll') }}
+          </t-button>
         </div>
 
-        <t-table :data="recent" :columns="columns" row-key="id" :loading="loading" size="small" hover>
+        <InlineError v-if="recentError" :message="recentError" @retry="loadRecent" />
+        <div class="desktop-table">
+        <t-table
+          v-if="recent.length || loadingRecent || !recentError"
+          :data="recent"
+          :columns="columns"
+          row-key="id"
+          :loading="loadingRecent"
+          size="small"
+          hover
+        >
           <template #flow="{ row }">
             <div class="flow-cell">
               <CopyableId :value="row.from_id" dim />
@@ -77,7 +93,47 @@
             <StatusDot v-if="!row.conn_end" status="active" :label="t('common.inProgress')" />
             <StatusDot v-else status="neutral" :label="t('common.ended')" :pulse="false" />
           </template>
+          <template #empty>
+            <TableEmpty
+              icon="history"
+              :title="t('dashboard.noRecent')"
+              :hint="t('dashboard.noRecentHint')"
+            />
+          </template>
         </t-table>
+        </div>
+
+        <div v-if="recent.length" class="mobile-card-list">
+          <div v-for="row in recent" :key="row.id" class="mobile-data-card">
+            <div class="flow-cell mobile-flow">
+              <span class="mobile-flow-part">
+                <span class="mobile-flow-label">{{ t('connLogs.fromLabel') }}</span>
+                <CopyableId :value="row.from_id" dim />
+              </span>
+              <span class="flow-arrow"><t-icon name="arrow-right" size="13px" /></span>
+              <span class="mobile-flow-part">
+                <span class="mobile-flow-label">{{ t('connLogs.toLabel') }}</span>
+                <CopyableId :value="row.rid" />
+              </span>
+            </div>
+            <div class="mobile-card-meta">
+              <span class="num">{{ row.conn_start || '-' }}</span>
+              <StatusDot v-if="!row.conn_end" status="active" :label="t('common.inProgress')" />
+              <StatusDot v-else status="neutral" :label="t('common.ended')" :pulse="false" />
+              <span class="mono">{{ row.duration || '-' }}</span>
+            </div>
+          </div>
+        </div>
+        <div v-else-if="loadingRecent" class="mobile-card-list">
+          <div class="empty-state">{{ t('common.loading') }}</div>
+        </div>
+        <div v-else-if="!recentError" class="mobile-card-list">
+          <TableEmpty
+            icon="history"
+            :title="t('dashboard.noRecent')"
+            :hint="t('dashboard.noRecentHint')"
+          />
+        </div>
       </div>
 
       <div class="dash-side">
@@ -87,9 +143,12 @@
               <h3 class="panel-title">{{ t('dashboard.onlineDevicesTitle') }}</h3>
               <div class="panel-sub">{{ t('dashboard.onlineDevicesSub') }}</div>
             </div>
-            <t-link theme="primary" @click="$router.push('/devices')">{{ t('dashboard.allDevices') }}</t-link>
+            <t-button variant="text" theme="primary" size="small" @click="$router.push('/devices')">
+              {{ t('dashboard.allDevices') }}
+            </t-button>
           </div>
 
+          <InlineError v-if="onlineError" :message="onlineError" @retry="loadOnline" />
           <div v-if="onlineDevices.length" class="online-list">
             <div v-for="dev in onlineDevices" :key="dev.rid" class="online-item">
               <div class="online-item-main">
@@ -105,9 +164,9 @@
               <t-tag v-if="dev.owner" variant="light" size="small">{{ dev.owner }}</t-tag>
             </div>
           </div>
-          <div v-else class="empty-state">
+          <div v-else-if="!onlineError" class="empty-state">
             <div class="empty-state-icon"><t-icon name="desktop" size="18px" /></div>
-            <div>{{ loading ? t('dashboard.loadingOnline') : t('dashboard.noOnline') }}</div>
+            <div>{{ loadingOnline ? t('dashboard.loadingOnline') : t('dashboard.noOnline') }}</div>
           </div>
         </div>
 
@@ -148,18 +207,25 @@
 
 <script setup>
 import { computed, onMounted, ref } from 'vue'
-import { MessagePlugin } from 'tdesign-vue-next'
 import { api } from '../api'
 import { store } from '../store'
 import { t } from '../i18n'
 import CopyableId from '../components/CopyableId.vue'
 import StatusDot from '../components/StatusDot.vue'
+import InlineError from '../components/InlineError.vue'
+import TableEmpty from '../components/TableEmpty.vue'
 
 const isAdmin = computed(() => !!store.user?.is_admin)
-const loading = ref(false)
+const loadingStats = ref(false)
+const loadingRecent = ref(false)
+const loadingOnline = ref(false)
+const statsError = ref('')
+const recentError = ref('')
+const onlineError = ref('')
 const stats = ref(null)
 const recent = ref([])
 const onlineDevices = ref([])
+const loadingAny = computed(() => loadingStats.value || loadingRecent.value || loadingOnline.value)
 
 const columns = computed(() => [
   { colKey: 'flow', title: t('dashboard.colFlow'), minWidth: 270 },
@@ -236,22 +302,48 @@ function openWebClient() {
   window.open('/web/', '_blank', 'noopener')
 }
 
-async function load() {
-  loading.value = true
+async function loadStats() {
+  loadingStats.value = true
   try {
-    const [s, logs, devs] = await Promise.all([
-      api.stats(),
-      api.connLogs({ current: 1, pageSize: 8 }),
-      api.devices({ current: 1, pageSize: 6, status: 'online' }),
-    ])
-    stats.value = s
-    recent.value = logs.list || []
-    onlineDevices.value = devs.list || []
+    stats.value = await api.stats()
+    statsError.value = ''
   } catch (e) {
-    MessagePlugin.error(e.message || t('common.loadFailed'))
+    statsError.value = e.message || t('common.loadFailed')
   } finally {
-    loading.value = false
+    loadingStats.value = false
   }
+}
+
+async function loadRecent() {
+  loadingRecent.value = true
+  try {
+    const logs = await api.connLogs({ current: 1, pageSize: 8 })
+    recent.value = logs.list || []
+    recentError.value = ''
+  } catch (e) {
+    recentError.value = e.message || t('common.loadFailed')
+  } finally {
+    loadingRecent.value = false
+  }
+}
+
+async function loadOnline() {
+  loadingOnline.value = true
+  try {
+    const devs = await api.devices({ current: 1, pageSize: 6, status: 'online' })
+    onlineDevices.value = devs.list || []
+    onlineError.value = ''
+  } catch (e) {
+    onlineError.value = e.message || t('common.loadFailed')
+  } finally {
+    loadingOnline.value = false
+  }
+}
+
+function load() {
+  loadStats()
+  loadRecent()
+  loadOnline()
 }
 
 onMounted(load)

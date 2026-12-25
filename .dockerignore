@@ -1,6 +1,12 @@
 .git
 .github
 .env*
+**/*.pem
+**/*.key
+**/*.p12
+**/*.sqlite3
+**/*.db
+**/*.sql
 .venv*/
 _dev/
 _migrate/

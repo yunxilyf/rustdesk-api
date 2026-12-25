@@ -6,6 +6,10 @@
         <p class="page-sub">{{ t('addressbooks.sub') }}</p>
       </div>
       <div class="page-head-actions">
+        <t-button variant="outline" :loading="loading || loadingPeers" @click="refreshAll">
+          <template #icon><t-icon name="refresh" /></template>
+          {{ t('common.refresh') }}
+        </t-button>
         <t-button v-if="isAdmin" theme="primary" @click="openAbDialog()">
           <template #icon><t-icon name="add" /></template>
           {{ t('addressbooks.createBtn') }}
@@ -21,19 +25,28 @@
           </t-input>
         </div>
 
-        <div v-if="!filteredBooks.length && !loading" class="empty-state">
-          <div class="empty-state-icon"><t-icon name="book" size="18px" /></div>
-          <div>{{ books.length ? t('addressbooks.noMatch') : t('addressbooks.emptyBooks') }}</div>
+        <InlineError v-if="booksError" :message="booksError" @retry="loadBooks" />
+        <div v-if="loading && !books.length" class="empty-state">
+          <t-loading size="small" />
         </div>
+        <TableEmpty
+          v-if="!filteredBooks.length && !loading && !booksError"
+          icon="book"
+          :title="bookFilter ? t('addressbooks.noMatch') : t('addressbooks.emptyBooks')"
+          :hint="bookFilter ? '' : t('addressbooks.emptyBooksHint')"
+          :action-text="bookFilter ? t('common.clearFilter') : isAdmin ? t('addressbooks.createBtn') : ''"
+          @action="handleBookEmptyAction"
+        />
 
-        <template v-else>
+        <template v-if="filteredBooks.length">
           <template v-if="sharedBooks.length">
             <div v-if="personalBooks.length" class="ab-section-label">
               {{ t('addressbooks.sharedSection', { count: sharedBooks.length }) }}
             </div>
-            <div
+            <button
               v-for="book in sharedBooks"
               :key="book.guid"
+              type="button"
               class="ab-item"
               :class="{ active: book.guid === currentGuid }"
               @click="selectBook(book)"
@@ -45,16 +58,17 @@
               <div class="ab-item-meta num">
                 {{ book.owner || t('addressbooks.noOwner') }} · {{ t('addressbooks.peerCount', { count: book.peer_count }) }}
               </div>
-            </div>
+            </button>
           </template>
 
           <template v-if="personalBooks.length">
             <div v-if="sharedBooks.length" class="ab-section-label">
               {{ t('addressbooks.personalSection', { count: personalBooks.length }) }}
             </div>
-            <div
+            <button
               v-for="book in personalBooks"
               :key="book.guid"
+              type="button"
               class="ab-item"
               :class="{ active: book.guid === currentGuid }"
               @click="selectBook(book)"
@@ -66,7 +80,7 @@
               <div class="ab-item-meta num">
                 {{ book.owner || t('addressbooks.noOwner') }} · {{ t('addressbooks.peerCount', { count: book.peer_count }) }}
               </div>
-            </div>
+            </button>
           </template>
         </template>
       </div>
@@ -118,6 +132,8 @@
                   {{ t('addressbooks.addPeerBtn') }}
                 </t-button>
               </div>
+              <InlineError v-if="peersError" :message="t('addressbooks.loadPeersFailed')" @retry="loadPeers" />
+              <div v-if="peers.length || loadingPeers || !peersError" class="desktop-table">
               <t-table :data="peers" :columns="peerColumns" row-key="id" :loading="loadingPeers" size="small" hover>
                 <template #id="{ row }">
                   <CopyableId :value="row.id" />
@@ -125,12 +141,20 @@
                 <template #platform="{ row }">
                   <OsBadge :os="row.platform" />
                 </template>
+                <template #alias="{ row }">
+                  <span v-if="row.alias" :title="row.alias">{{ row.alias }}</span>
+                  <span v-else class="muted">-</span>
+                </template>
+                <template #hostname="{ row }">
+                  <span v-if="row.hostname" :title="row.hostname">{{ row.hostname }}</span>
+                  <span v-else class="muted">-</span>
+                </template>
                 <template #tags="{ row }">
                   <span
                     v-for="tag in row.tags"
                     :key="tag"
                     class="tag-chip"
-                    :style="{ backgroundColor: tagColor(tagColorOf(tag)) }"
+                    :style="tagChipStyle(tagColorOf(tag))"
                   >{{ tag }}</span>
                   <span v-if="!row.tags?.length" class="muted">-</span>
                 </template>
@@ -141,13 +165,69 @@
                   </span>
                   <span v-else class="muted">-</span>
                 </template>
+                <template #note="{ row }">
+                  <span v-if="row.note" class="text-secondary" :title="row.note">{{ row.note }}</span>
+                  <span v-else class="muted">-</span>
+                </template>
                 <template #op="{ row }">
-                  <t-link theme="primary" @click="openPeerDialog(row)">{{ t('common.edit') }}</t-link>
+                  <t-button variant="text" theme="primary" size="small" @click="openPeerDialog(row)">{{ t('common.edit') }}</t-button>
                   <t-popconfirm :content="t('addressbooks.removePeerConfirm')" @confirm="removePeer(row)">
-                    <t-link theme="danger" class="link-gap">{{ t('common.remove') }}</t-link>
+                    <t-button variant="text" theme="danger" size="small">{{ t('common.remove') }}</t-button>
                   </t-popconfirm>
                 </template>
+                <template #empty>
+                  <TableEmpty
+                    icon="book"
+                    :title="peerKeyword ? t('addressbooks.noMatch') : t('addressbooks.emptyPeers')"
+                    :hint="peerKeyword ? '' : t('addressbooks.emptyPeersHint')"
+                    :action-text="peerKeyword ? t('common.clearFilter') : t('addressbooks.addPeerBtn')"
+                    @action="peerKeyword ? clearPeerSearch() : openPeerDialog()"
+                  />
+                </template>
               </t-table>
+              </div>
+
+              <div v-if="loadingPeers && !peers.length" class="mobile-card-list mobile-loading">
+                <t-loading size="small" /><span>{{ t('common.loading') }}</span>
+              </div>
+              <div v-else-if="peers.length" class="mobile-card-list">
+                <div v-for="row in peers" :key="row.id" class="mobile-data-card">
+                  <div class="mobile-card-head">
+                    <div class="mobile-card-title">{{ row.alias || row.hostname || row.id }}</div>
+                    <CopyableId :value="row.id" />
+                  </div>
+                  <div class="mobile-card-meta">
+                    <OsBadge v-if="row.platform" :os="row.platform" />
+                    <span v-if="row.hostname">{{ row.hostname }}</span>
+                    <span v-if="row.username">{{ row.username }}</span>
+                  </div>
+                  <div v-if="row.tags?.length" class="mobile-card-meta">
+                    <span v-for="tag in row.tags" :key="tag" class="tag-chip" :style="tagChipStyle(tagColorOf(tag))">{{ tag }}</span>
+                  </div>
+                  <div v-if="row.note" class="mobile-card-meta">{{ row.note }}</div>
+                  <div v-if="row.has_password" class="mobile-card-meta">
+                    <span class="lock-badge">
+                      <t-icon name="lock-on" size="13px" />
+                      <span>{{ t('addressbooks.passwordSaved') }}</span>
+                    </span>
+                  </div>
+                  <div class="mobile-card-actions">
+                    <t-button variant="text" theme="primary" size="small" @click="openPeerDialog(row)">{{ t('common.edit') }}</t-button>
+                    <t-popconfirm :content="t('addressbooks.removePeerConfirm')" @confirm="removePeer(row)">
+                      <t-button variant="text" theme="danger" size="small">{{ t('common.remove') }}</t-button>
+                    </t-popconfirm>
+                  </div>
+                </div>
+              </div>
+              <div v-else-if="!loadingPeers && !peersError" class="mobile-card-list">
+                <TableEmpty
+                  icon="book"
+                  :title="peerKeyword ? t('addressbooks.noMatch') : t('addressbooks.emptyPeers')"
+                  :hint="peerKeyword ? '' : t('addressbooks.emptyPeersHint')"
+                  :action-text="peerKeyword ? t('common.clearFilter') : t('addressbooks.addPeerBtn')"
+                  @action="peerKeyword ? clearPeerSearch() : openPeerDialog()"
+                />
+              </div>
             </t-tab-panel>
 
             <t-tab-panel value="tags" :label="t('addressbooks.tabTags', { count: tags.length })">
@@ -158,21 +238,39 @@
                   {{ t('addressbooks.addTagBtn') }}
                 </t-button>
               </div>
+              <InlineError v-if="tagsError" :message="t('addressbooks.loadTagsFailed')" @retry="loadTags" />
               <t-table :data="tags" :columns="tagColumns" row-key="name" size="small" hover>
                 <template #color="{ row }">
-                  <span class="tag-chip" :style="{ backgroundColor: tagColor(row.color) }">{{ row.name }}</span>
+                  <span class="tag-chip" :style="tagChipStyle(row.color)">{{ row.name }}</span>
                 </template>
                 <template #op="{ row }">
-                  <t-link theme="primary" @click="openTagDialog(row)">{{ t('common.edit') }}</t-link>
+                  <t-button variant="text" theme="primary" size="small" @click="openTagDialog(row)">{{ t('common.edit') }}</t-button>
                   <t-popconfirm :content="t('addressbooks.deleteTagConfirm')" @confirm="removeTag(row)">
-                    <t-link theme="danger" class="link-gap">{{ t('common.delete') }}</t-link>
+                    <t-button variant="text" theme="danger" size="small">{{ t('common.delete') }}</t-button>
                   </t-popconfirm>
+                </template>
+                <template #empty>
+                  <TableEmpty
+                    icon="book"
+                    :title="t('addressbooks.emptyTags')"
+                    :hint="t('addressbooks.emptyTagsHint')"
+                    :action-text="t('addressbooks.addTagBtn')"
+                    @action="openTagDialog()"
+                  />
                 </template>
               </t-table>
             </t-tab-panel>
           </t-tabs>
         </template>
-        <div v-else class="empty-state">
+        <TableEmpty
+          v-else-if="!books.length && !loading && !booksError"
+          icon="book"
+          :title="t('addressbooks.emptyBooks')"
+          :hint="t('addressbooks.emptyBooksHint')"
+          :action-text="isAdmin ? t('addressbooks.createBtn') : ''"
+          @action="openAbDialog()"
+        />
+        <div v-else-if="books.length" class="empty-state">
           <div class="empty-state-icon"><t-icon name="book" size="18px" /></div>
           <div>{{ t('addressbooks.selectPrompt') }}</div>
         </div>
@@ -267,6 +365,8 @@
                 :class="{ active: Number(tagForm.color) === c.value }"
                 :style="{ backgroundColor: tagColor(c.value) }"
                 :title="c.label"
+                :aria-label="c.label"
+                :aria-pressed="Number(tagForm.color) === c.value"
                 @click="tagForm.color = c.value"
               />
               <button
@@ -275,6 +375,8 @@
                 class="tag-color active"
                 :style="{ backgroundColor: tagColor(tagForm.color) }"
                 :title="t('addressbooks.colorClient', { hex: colorHex(tagForm.color) })"
+                :aria-label="t('addressbooks.colorClient', { hex: colorHex(tagForm.color) })"
+                aria-pressed="true"
               />
             </div>
             <div class="tag-color-tip">{{ colorLabel(tagForm.color) }}</div>
@@ -293,6 +395,8 @@ import { store } from '../store'
 import { t } from '../i18n'
 import CopyableId from '../components/CopyableId.vue'
 import OsBadge from '../components/OsBadge.vue'
+import InlineError from '../components/InlineError.vue'
+import TableEmpty from '../components/TableEmpty.vue'
 
 // 与客户端 flutter/lib/common.dart str2color2 完全一致的 12 色调色板（ARGB）
 const TAG_COLOR_DEFS = [
@@ -339,6 +443,9 @@ const sharedBooks = computed(() => filteredBooks.value.filter((b) => !b.is_perso
 const personalBooks = computed(() => filteredBooks.value.filter((b) => b.is_personal))
 
 const loading = ref(false)
+const booksError = ref('')
+const peersError = ref('')
+const tagsError = ref('')
 const peers = ref([])
 const tags = ref([])
 const loadingPeers = ref(false)
@@ -346,14 +453,13 @@ const peerKeyword = ref('')
 const tab = ref('peers')
 
 const peerColumns = computed(() => [
-  { colKey: 'id', title: t('addressbooks.colId'), width: 132 },
-  { colKey: 'alias', title: t('addressbooks.colAlias'), width: 96, ellipsis: true },
-  { colKey: 'hostname', title: t('addressbooks.colHostname'), ellipsis: true },
-  { colKey: 'platform', title: t('addressbooks.colPlatform'), width: 102 },
-  { colKey: 'has_password', title: t('addressbooks.colSharedPassword'), width: 86 },
-  { colKey: 'tags', title: t('addressbooks.colTags'), width: 98, ellipsis: true },
-  { colKey: 'note', title: t('common.note'), ellipsis: true },
-  { colKey: 'op', title: t('common.actions'), width: 120 },
+  { colKey: 'id', title: t('addressbooks.colId'), width: 118 },
+  { colKey: 'alias', title: t('addressbooks.colAlias'), width: 110, ellipsis: true },
+  { colKey: 'hostname', title: t('addressbooks.colHostname'), minWidth: 120, ellipsis: true },
+  { colKey: 'has_password', title: t('addressbooks.colSharedPassword'), width: 88 },
+  { colKey: 'tags', title: t('addressbooks.colTags'), width: 112 },
+  { colKey: 'note', title: t('common.note'), minWidth: 100, ellipsis: true },
+  { colKey: 'op', title: t('common.actions'), width: 112 },
 ])
 
 const tagColumns = computed(() => [
@@ -374,6 +480,20 @@ function tagColor(color) {
   const g = (n >> 8) & 255
   const b = n & 255
   return `rgb(${r}, ${g}, ${b})`
+}
+function tagTextColor(color) {
+  const n = Number(color) >>> 0
+  if (!n) return '#ffffff'
+  const channel = (value) => {
+    const c = value / 255
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4
+  }
+  const luminance =
+    0.2126 * channel((n >> 16) & 255) + 0.7152 * channel((n >> 8) & 255) + 0.0722 * channel(n & 255)
+  return luminance > 0.179 ? '#111827' : '#ffffff'
+}
+function tagChipStyle(color) {
+  return { backgroundColor: tagColor(color), color: tagTextColor(color) }
 }
 function colorHex(color) {
   const n = Number(color) >>> 0
@@ -396,7 +516,9 @@ async function loadBooks() {
     const data = await api.addressbooks()
     books.value = data.list || []
     if (!currentGuid.value && books.value.length) currentGuid.value = books.value[0].guid
+    booksError.value = ''
   } catch (e) {
+    booksError.value = e.message || t('common.loadFailed')
     MessagePlugin.error(e.message || t('common.loadFailed'))
   } finally {
     loading.value = false
@@ -404,32 +526,72 @@ async function loadBooks() {
 }
 
 async function selectBook(book) {
+  if (currentGuid.value !== book.guid) {
+    currentGuid.value = book.guid
+    peers.value = []
+    tags.value = []
+    peersError.value = ''
+    tagsError.value = ''
+  }
   currentGuid.value = book.guid
   tab.value = 'peers'
   await Promise.all([loadPeers(), loadTags()])
 }
 
+async function refreshAll() {
+  await loadBooks()
+  if (currentGuid.value) await Promise.all([loadPeers(), loadTags()])
+}
+
+function handleBookEmptyAction() {
+  if (bookFilter.value) {
+    bookFilter.value = ''
+    return
+  }
+  openAbDialog()
+}
+
+let peersRequest = 0
+let tagsRequest = 0
+
 async function loadPeers() {
-  if (!currentGuid.value) return
+  const guid = currentGuid.value
+  if (!guid) return
+  const seq = ++peersRequest
   loadingPeers.value = true
   try {
-    const data = await api.abPeers(currentGuid.value, { keyword: peerKeyword.value })
+    const data = await api.abPeers(guid, { keyword: peerKeyword.value })
+    if (seq !== peersRequest || guid !== currentGuid.value) return
     peers.value = data.list || []
+    peersError.value = ''
   } catch (e) {
+    if (seq !== peersRequest || guid !== currentGuid.value) return
+    peersError.value = e.message || t('addressbooks.loadPeersFailed')
     MessagePlugin.error(e.message || t('addressbooks.loadPeersFailed'))
   } finally {
-    loadingPeers.value = false
+    if (seq === peersRequest) loadingPeers.value = false
   }
 }
 
 async function loadTags() {
-  if (!currentGuid.value) return
+  const guid = currentGuid.value
+  if (!guid) return
+  const seq = ++tagsRequest
   try {
-    const data = await api.abTags(currentGuid.value)
+    const data = await api.abTags(guid)
+    if (seq !== tagsRequest || guid !== currentGuid.value) return
     tags.value = data.list || []
+    tagsError.value = ''
   } catch (e) {
+    if (seq !== tagsRequest || guid !== currentGuid.value) return
+    tagsError.value = e.message || t('addressbooks.loadTagsFailed')
     MessagePlugin.error(e.message || t('addressbooks.loadTagsFailed'))
   }
+}
+
+function clearPeerSearch() {
+  peerKeyword.value = ''
+  loadPeers()
 }
 
 const ruleOptions = computed(() => [

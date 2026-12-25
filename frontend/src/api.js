@@ -1,4 +1,5 @@
 import { t } from './i18n'
+import { broadcastAuthLogout, clearWebClientSession } from './webclient'
 
 const BASE = '/api/console'
 
@@ -44,7 +45,11 @@ async function request(method, path, { query, body, silent401 } = {}) {
     throw new ApiError(t('api.networkError'), 0)
   }
   if (res.status === 401) {
-    if (!silent401) window.dispatchEvent(new CustomEvent('console:unauthorized'))
+    clearWebClientSession()
+    broadcastAuthLogout()
+    if (!silent401) {
+      window.dispatchEvent(new CustomEvent('console:unauthorized'))
+    }
     throw new ApiError(t('api.unauthorized'), 401)
   }
   let data = {}

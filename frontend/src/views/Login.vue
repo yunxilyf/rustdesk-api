@@ -5,7 +5,7 @@
         <t-button
           variant="outline"
           shape="circle"
-          aria-label="Language"
+          :aria-label="t('lang.switchTooltip', { label: currentLangLabel })"
           :title="t('lang.switchTooltip', { label: currentLangLabel })"
         >
           <template #icon><t-icon name="translate" /></template>
@@ -64,38 +64,108 @@
           class="login-web-tip"
           :message="t('login.webTip')"
         />
-        <t-form v-if="!setupPending" :data="form" label-width="0" :show-error-message="false" @submit="submit">
-          <t-form-item name="username">
-            <t-input v-model="form.username" size="large" :placeholder="t('login.usernamePlaceholder')" clearable autofocus>
+        <t-alert v-if="formError" theme="error" class="login-form-error" :message="formError" />
+        <t-form
+          v-if="!setupPending"
+          :data="form"
+          label-align="top"
+          label-width="100%"
+          :show-error-message="false"
+          @submit="submit"
+        >
+          <t-form-item
+            name="username"
+            :label="t('login.usernameLabel')"
+            for="login-username"
+            :status="errors.username ? 'error' : undefined"
+          >
+            <t-input
+              v-model="form.username"
+              name="login-username"
+              autocomplete="username"
+              size="large"
+              :placeholder="t('login.usernamePlaceholder')"
+              :status="errors.username ? 'error' : 'default'"
+              clearable
+              autofocus
+              @change="clearError('username')"
+            >
               <template #prefix-icon><t-icon name="user" /></template>
             </t-input>
+            <div v-if="errors.username" id="login-username-error" class="field-error" role="alert">
+              {{ errors.username }}
+            </div>
           </t-form-item>
-          <t-form-item name="password">
+          <t-form-item
+            name="password"
+            :label="t('login.passwordLabel')"
+            for="login-password"
+            :status="errors.password ? 'error' : undefined"
+          >
             <t-input
               v-model="form.password"
+              name="login-password"
               type="password"
+              autocomplete="current-password"
               size="large"
               :placeholder="t('login.passwordPlaceholder')"
+              :status="errors.password ? 'error' : 'default'"
+              @change="clearError('password')"
               @enter="submit"
             >
               <template #prefix-icon><t-icon name="lock-on" /></template>
             </t-input>
+            <div v-if="setupMode || registerMode" class="field-hint">{{ t('login.passwordRule') }}</div>
+            <div v-if="errors.password" id="login-password-error" class="field-error" role="alert">
+              {{ errors.password }}
+            </div>
           </t-form-item>
-          <t-form-item v-if="setupMode || registerMode" name="confirm">
+          <t-form-item
+            v-if="setupMode || registerMode"
+            name="confirm"
+            :label="t('login.confirmLabel')"
+            for="login-confirm"
+            :status="errors.confirm ? 'error' : undefined"
+          >
             <t-input
               v-model="form.confirm"
+              name="login-confirm"
               type="password"
+              autocomplete="new-password"
               size="large"
               :placeholder="t('login.confirmPlaceholder')"
+              :status="errors.confirm ? 'error' : 'default'"
+              @change="clearError('confirm')"
               @enter="submit"
             >
               <template #prefix-icon><t-icon name="lock-on" /></template>
             </t-input>
+            <div v-if="errors.confirm" id="login-confirm-error" class="field-error" role="alert">
+              {{ errors.confirm }}
+            </div>
           </t-form-item>
-          <t-form-item v-if="setupMode" name="setupToken">
-            <t-input v-model="form.setupToken" type="password" size="large" :placeholder="t('login.setupTokenPlaceholder')">
+          <t-form-item
+            v-if="setupMode"
+            name="setupToken"
+            :label="t('login.setupTokenLabel')"
+            for="login-setup-token"
+            :status="errors.setupToken ? 'error' : undefined"
+          >
+            <t-input
+              v-model="form.setupToken"
+              name="login-setup-token"
+              type="password"
+              autocomplete="one-time-code"
+              size="large"
+              :placeholder="t('login.setupTokenPlaceholder')"
+              :status="errors.setupToken ? 'error' : 'default'"
+              @change="clearError('setupToken')"
+            >
               <template #prefix-icon><t-icon name="key" /></template>
             </t-input>
+            <div v-if="errors.setupToken" id="login-setup-token-error" class="field-error" role="alert">
+              {{ errors.setupToken }}
+            </div>
           </t-form-item>
           <t-button theme="primary" type="submit" size="large" block :loading="loading">
             {{ submitText }}
@@ -117,10 +187,16 @@
           </a>
         </div>
         <div v-if="!setupMode" class="login-switch">
-          <a v-if="!registerMode && allowRegistration" class="login-link" @click="switchMode(true)">{{ t('login.goRegister') }}</a>
-          <a v-else-if="registerMode" class="login-link" @click="switchMode(false)">{{ t('login.goLogin') }}</a>
+          <button v-if="!registerMode && allowRegistration" type="button" class="login-link" @click="switchMode(true)">
+            {{ t('login.goRegister') }}
+          </button>
+          <button v-else-if="registerMode" type="button" class="login-link" @click="switchMode(false)">
+            {{ t('login.goLogin') }}
+          </button>
           <span v-if="fromWebClient && !registerMode && allowRegistration" class="login-switch-sep">·</span>
-          <a v-if="fromWebClient && !registerMode" class="login-link" @click="goConsoleLogin">{{ t('login.onlyConsole') }}</a>
+          <button v-if="fromWebClient && !registerMode" type="button" class="login-link" @click="goConsoleLogin">
+            {{ t('login.onlyConsole') }}
+          </button>
         </div>
       </div>
     </div>
@@ -128,7 +204,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { MessagePlugin } from 'tdesign-vue-next'
 import { api } from '../api'
@@ -141,6 +217,8 @@ import { updatePageTitle } from '../router'
 const router = useRouter()
 const route = useRoute()
 const form = reactive({ username: '', password: '', confirm: '', setupToken: '' })
+const errors = reactive({ username: '', password: '', confirm: '', setupToken: '' })
+const formError = ref('')
 const loading = ref(false)
 const setupMode = ref(false)
 const setupPending = ref(false)
@@ -148,6 +226,34 @@ const registerMode = ref(false)
 const allowRegistration = ref(false)
 const providers = ref([])
 const fromWebClient = ref(new URLSearchParams(window.location.search).get('next') === '/web/')
+const fieldIds = {
+  username: 'login-username',
+  password: 'login-password',
+  confirm: 'login-confirm',
+  setupToken: 'login-setup-token',
+}
+
+function syncFieldAttrs() {
+  for (const [key, id] of Object.entries(fieldIds)) {
+    const input = document.querySelector(`input[name="${id}"]`)
+    if (!input) continue
+    input.id = id
+    input.setAttribute('aria-invalid', errors[key] ? 'true' : 'false')
+    if (errors[key]) input.setAttribute('aria-describedby', `${id}-error`)
+    else input.removeAttribute('aria-describedby')
+  }
+}
+
+async function clearError(key) {
+  if (!errors[key]) return
+  errors[key] = ''
+  await nextTick()
+  syncFieldAttrs()
+}
+
+function setErrors(next) {
+  for (const key of Object.keys(errors)) errors[key] = next[key] || ''
+}
 
 const currentLangLabel = computed(() => LOCALES.find((item) => item.value === i18nState.locale)?.label || '简体中文')
 const langOptions = computed(() =>
@@ -178,7 +284,7 @@ const PROVIDER_ICONS = {
 }
 
 function oauthIcon(type) {
-  return PROVIDER_ICONS[type] || PROVIDER_ICONS.oidc
+  return Object.hasOwn(PROVIDER_ICONS, type) ? PROVIDER_ICONS[type] : PROVIDER_ICONS.oidc
 }
 
 function oauthName(provider) {
@@ -218,6 +324,9 @@ function switchMode(toRegister) {
   registerMode.value = toRegister
   form.password = ''
   form.confirm = ''
+  formError.value = ''
+  setErrors({})
+  nextTick(syncFieldAttrs)
 }
 
 function goConsoleLogin() {
@@ -240,21 +349,30 @@ function goNext() {
 }
 
 async function submit() {
-  if (!form.username || !form.password) {
-    MessagePlugin.warning(t('login.warnEmpty'))
+  const next = {}
+  if (!form.username.trim()) next.username = t('login.errorUsernameRequired')
+  if (!form.password) next.password = t('login.errorPasswordRequired')
+  if (setupMode.value && !form.setupToken.trim()) next.setupToken = t('login.errorSetupTokenRequired')
+  if ((setupMode.value || registerMode.value) && form.password && form.password.length < 8) {
+    next.password = t('login.warnPasswordLen')
+  }
+  if ((setupMode.value || registerMode.value) && !form.confirm) {
+    next.confirm = t('login.errorConfirmRequired')
+  } else if ((setupMode.value || registerMode.value) && form.confirm !== form.password) {
+    next.confirm = t('login.warnPasswordMismatch')
+  }
+  setErrors(next)
+  formError.value = ''
+  await nextTick()
+  syncFieldAttrs()
+  const firstInvalid = Object.keys(fieldIds).find((key) => next[key])
+  if (firstInvalid) {
+    document.querySelector(`input[name="${fieldIds[firstInvalid]}"]`)?.focus()
     return
   }
   loading.value = true
   try {
     if (setupMode.value) {
-      if (form.password.length < 8) {
-        MessagePlugin.warning(t('login.warnPasswordLen'))
-        return
-      }
-      if (form.password !== form.confirm) {
-        MessagePlugin.warning(t('login.warnPasswordMismatch'))
-        return
-      }
       const data = await api.setup({
         username: form.username.trim(),
         password: form.password,
@@ -266,14 +384,6 @@ async function submit() {
       return
     }
     if (registerMode.value) {
-      if (form.password.length < 8) {
-        MessagePlugin.warning(t('login.warnPasswordLen'))
-        return
-      }
-      if (form.password !== form.confirm) {
-        MessagePlugin.warning(t('login.warnPasswordMismatch'))
-        return
-      }
       await api.register({ username: form.username.trim(), password: form.password })
       MessagePlugin.success(t('login.registerSuccess'))
       switchMode(false)
@@ -284,7 +394,8 @@ async function submit() {
     MessagePlugin.success(t('login.loginSuccess'))
     goNext()
   } catch (e) {
-    MessagePlugin.error(e.message || t('common.operationFailed'))
+    formError.value = e.message || t('common.operationFailed')
+    MessagePlugin.error(formError.value)
   } finally {
     loading.value = false
   }
@@ -306,7 +417,11 @@ onMounted(async () => {
     /* 忽略：未配置第三方登录时不出按钮 */
     providers.value = []
   }
+  await nextTick()
+  syncFieldAttrs()
 })
+
+watch([setupMode, registerMode], () => nextTick(syncFieldAttrs))
 </script>
 
 <style scoped>
@@ -316,7 +431,13 @@ onMounted(async () => {
 }
 
 .login-card :deep(.t-form__label) {
-  display: none;
+  display: block;
+  width: 100% !important;
+  padding-bottom: 6px;
+  color: var(--app-text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
 }
 
 .login-card :deep(.t-form__controls) {
@@ -325,10 +446,21 @@ onMounted(async () => {
 }
 
 .login-card :deep(.t-form__controls-content) {
+  display: flex;
+  flex-wrap: wrap;
+  width: 100%;
+}
+
+.login-card :deep(.t-form__controls-content) .field-error {
+  flex: 0 0 100%;
   width: 100%;
 }
 
 .login-card :deep(.t-input__wrap) {
   width: 100%;
+}
+
+.login-card :deep(.t-form__item) {
+  text-align: left;
 }
 </style>

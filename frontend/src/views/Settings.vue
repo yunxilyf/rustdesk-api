@@ -239,8 +239,9 @@
                         v-if="versionInfo.release_url"
                         theme="primary"
                         class="link-gap"
-                        :href="versionInfo.release_url"
-                        target="_blank"
+                  :href="versionInfo.release_url"
+                  target="_blank"
+                  rel="noopener noreferrer"
                       >
                         {{ t('settings.viewReleaseNotes') }}
                       </t-link>
@@ -269,14 +270,17 @@
 
 <script setup>
 import { computed, onMounted, reactive, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { DialogPlugin, MessagePlugin } from 'tdesign-vue-next'
 import { api } from '../api'
-import { setUser, store } from '../store'
+import { clearUser, setUser, store } from '../store'
 import { setThemeMode, themeState } from '../theme'
 import { LOCALES, i18nState, setLocale, t } from '../i18n'
+import { broadcastAuthLogout, clearWebClientSession } from '../webclient'
 import StatusDot from '../components/StatusDot.vue'
 
 const user = computed(() => store.user)
+const router = useRouter()
 const activeTab = ref('account')
 const saving = ref(false)
 const savingProfile = ref(false)
@@ -470,10 +474,11 @@ async function saveOidc() {
       MessagePlugin.warning(t('settings.warnMissingIssuer', { op }))
       return
     }
-    if (issuer && !/^https?:\/\//i.test(issuer)) {
-      MessagePlugin.warning(t('settings.warnInvalidIssuer', { op }))
-      return
-    }
+  const isLocalHttpIssuer = /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/i.test(issuer)
+  if (issuer && !/^https:\/\//i.test(issuer) && !(import.meta.env.DEV && isLocalHttpIssuer)) {
+    MessagePlugin.warning(t('settings.warnInvalidIssuer', { op }))
+    return
+  }
     if (!p.has_secret && !p.client_secret && !p.clear_secret) {
       MessagePlugin.warning(t('settings.warnMissingSecret', { op }))
       return
@@ -568,6 +573,10 @@ async function submit() {
   try {
     await api.changePassword(form.old, form.password)
     MessagePlugin.success(t('settings.passwordChanged'))
+    clearWebClientSession()
+    broadcastAuthLogout()
+    clearUser()
+    router.replace({ name: 'login' })
     form.old = ''
     form.password = ''
     form.confirm = ''

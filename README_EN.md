@@ -62,6 +62,7 @@ Save the [Compose template](deploy/docker-compose.quickstart.yml) as `docker-com
 
 ```bash
 mkdir -p data/db data/records data/logs webroot
+sudo chown -R 10001:10001 data webroot  # Linux only; skip on Docker Desktop
 docker compose up -d
 docker compose exec rustdesk-api python manage.py ensure_admin
 curl -fsS http://127.0.0.1:21114/api/health
@@ -71,11 +72,12 @@ curl -fsS http://127.0.0.1:21114/api/health
 
 The quickstart template publishes port 21114 on all interfaces for LAN trials; restrict it with a firewall or put it behind an HTTPS reverse proxy. `deploy/docker-compose.prod.yaml` binds to `127.0.0.1` only. For remote clients, set up an HTTPS reverse proxy and configure `ALLOWED_HOSTS`, `CSRF_TRUSTED_ORIGINS`, `HTTPS=1`, and `BEHIND_PROXY=1`.
 
-To build from source, configure `.env` in the checkout and run `docker compose -f deploy/docker-compose.prod.yaml up -d --build`. See the [deployment guide](docs/deployment.md) for database configuration, reverse proxy and backups.
+To build from source, configure `.env` in the checkout, create and authorize the data directories (on Linux: `mkdir -p data/db data/records data/logs webroot && sudo chown -R 10001:10001 data webroot`), then run `docker compose --env-file .env -f deploy/docker-compose.prod.yaml up -d --build`. See the [deployment guide](docs/deployment.md) for database configuration, reverse proxy and backups.
 
 ## Upgrade notes
 
 - Production needs a private random `SECRET_KEY`. Rotate any administrator password set using the old default.
+- **The client polling OIDC flow is disabled by default**: the server cannot prove that the polling client is the browser that completed login, so a forwarded login link could let another party collect the token. Console (browser) OIDC login is unaffected. Set `OIDC_CLIENT_FLOW=1` only after accepting that risk.
 - Clients using old-format tokens need to sign in again. Requests carrying a valid Bearer token can renew it before expiry.
 - Use `ensure_admin` for initial setup. Web setup requires a separate `WEB_SETUP_TOKEN` while the database is empty.
 - Legacy server recording uploads are disabled. Switch-grant requests return a denial until signature verification is implemented.

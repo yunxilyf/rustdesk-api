@@ -6,6 +6,10 @@
         <p class="page-sub">{{ t('groups.sub') }}</p>
       </div>
       <div class="page-head-actions">
+        <t-button variant="outline" :loading="loading" @click="load">
+          <template #icon><t-icon name="refresh" /></template>
+          {{ t('common.refresh') }}
+        </t-button>
         <t-button theme="primary" @click="openDialog()">
           <template #icon><t-icon name="add" /></template>
           {{ t('groups.createBtn') }}
@@ -14,7 +18,9 @@
     </div>
 
     <div class="table-card">
-      <t-table :data="rows" :columns="columns" row-key="guid" :loading="loading" hover>
+        <InlineError v-if="loadError" :message="loadError" @retry="load" />
+      <div v-if="rows.length || !loadError" class="desktop-table">
+      <t-table :data="rows" :columns="columns" row-key="guid" :loading="loading" hover size="medium">
         <template #owner="{ row }">
           <span v-if="row.owner">{{ row.owner }}</span>
           <span v-else class="muted">{{ t('groups.publicOwner') }}</span>
@@ -27,16 +33,62 @@
           <span v-else class="muted">-</span>
         </template>
         <template #op="{ row }">
-          <t-link theme="primary" @click="openMembers(row)">{{ t('groups.members') }}</t-link>
-          <t-link theme="primary" class="link-gap" @click="openDialog(row)">{{ t('common.edit') }}</t-link>
+          <t-button variant="text" theme="primary" size="small" :disabled="!row.guid" @click="openMembers(row)">{{ t('groups.members') }}</t-button>
+          <t-button variant="text" theme="primary" size="small" @click="openDialog(row)">{{ t('common.edit') }}</t-button>
           <t-popconfirm :content="t('groups.deleteConfirm')" @confirm="remove(row)">
-            <t-link theme="danger" class="link-gap">{{ t('common.delete') }}</t-link>
+            <t-button variant="text" theme="danger" size="small">{{ t('common.delete') }}</t-button>
           </t-popconfirm>
         </template>
+        <template #empty>
+          <TableEmpty
+            icon="folder"
+            :title="t('groups.empty')"
+            :action-text="t('groups.createBtn')"
+            @action="openDialog()"
+          />
+        </template>
       </t-table>
+      </div>
+
+      <div v-if="loading && !rows.length" class="mobile-card-list">
+        <div class="mobile-loading"><t-loading size="small" /><span>{{ t('common.loading') }}</span></div>
+      </div>
+      <div v-else-if="rows.length" class="mobile-card-list">
+        <div v-for="row in rows" :key="row.guid" class="mobile-data-card">
+          <div class="mobile-card-head">
+            <div class="mobile-card-title">{{ row.name }}</div>
+            <t-tag variant="light" size="small" class="num">{{ t('groups.countUnit', { count: row.member_count }) }}</t-tag>
+          </div>
+          <div class="mobile-card-meta">
+            <span>{{ row.owner || t('groups.publicOwner') }}</span>
+            <span v-if="row.note">{{ row.note }}</span>
+          </div>
+          <div class="mobile-card-actions">
+            <t-button variant="text" theme="primary" size="small" :disabled="!row.guid" @click="openMembers(row)">{{ t('groups.members') }}</t-button>
+            <t-button variant="text" theme="primary" size="small" @click="openDialog(row)">{{ t('common.edit') }}</t-button>
+            <t-popconfirm :content="t('groups.deleteConfirm')" @confirm="remove(row)">
+              <t-button variant="text" theme="danger" size="small">{{ t('common.delete') }}</t-button>
+            </t-popconfirm>
+          </div>
+        </div>
+      </div>
+      <div v-else-if="!loading && !loadError" class="mobile-card-list">
+        <TableEmpty
+          icon="folder"
+          :title="t('groups.empty')"
+          :action-text="t('groups.createBtn')"
+          @action="openDialog()"
+        />
+      </div>
 
       <div class="card-footer">
-        <t-pagination v-model="page.current" v-model:page-size="page.pageSize" :total="total" @change="load" />
+        <t-pagination
+          v-model="page.current"
+          v-model:page-size="page.pageSize"
+          :total="total"
+          :page-size-options="[10, 20, 50, 100]"
+          @change="load"
+        />
       </div>
     </div>
 
@@ -57,11 +109,12 @@
         <t-input v-model="newRid" :placeholder="t('groups.addRidPlaceholder')" clearable class="spacer" @enter="addMember" />
         <t-button theme="primary" @click="addMember">{{ t('common.add') }}</t-button>
       </div>
+      <InlineError v-if="membersError" :message="t('groups.loadMembersFailed')" @retry="loadMembers" />
       <t-table v-if="loadingMembers || members.length" :data="members" :columns="memberColumns" row-key="rid" size="small" :loading="loadingMembers" hover>
         <template #rid="{ row }"><CopyableId :value="row.rid" /></template>
         <template #op="{ row }">
           <t-popconfirm :content="t('groups.removeMemberConfirm')" @confirm="removeMember(row)">
-            <t-link theme="danger">{{ t('groups.removeMember') }}</t-link>
+            <t-button variant="text" theme="danger" size="small">{{ t('groups.removeMember') }}</t-button>
           </t-popconfirm>
         </template>
       </t-table>
@@ -79,18 +132,21 @@ import { MessagePlugin } from 'tdesign-vue-next'
 import { api } from '../api'
 import { t } from '../i18n'
 import CopyableId from '../components/CopyableId.vue'
+import InlineError from '../components/InlineError.vue'
+import TableEmpty from '../components/TableEmpty.vue'
 
 const rows = ref([])
 const total = ref(0)
 const loading = ref(false)
+const loadError = ref('')
 const page = reactive({ current: 1, pageSize: 20 })
 
 const columns = computed(() => [
-  { colKey: 'name', title: t('groups.colName'), minWidth: 180 },
-  { colKey: 'owner', title: t('groups.colOwner'), width: 140 },
-  { colKey: 'member_count', title: t('groups.colCount'), width: 110 },
-  { colKey: 'note', title: t('common.note'), ellipsis: true },
-  { colKey: 'op', title: t('common.actions'), width: 210 },
+  { colKey: 'name', title: t('groups.colName'), minWidth: 160 },
+  { colKey: 'owner', title: t('groups.colOwner'), width: 140, className: 'col-hide-mobile' },
+  { colKey: 'member_count', title: t('groups.colCount'), width: 110, className: 'col-hide-mobile' },
+  { colKey: 'note', title: t('common.note'), ellipsis: true, className: 'col-hide-mobile' },
+  { colKey: 'op', title: t('common.actions'), width: 190 },
 ])
 
 async function load() {
@@ -99,7 +155,9 @@ async function load() {
     const data = await api.groups({ current: page.current, pageSize: page.pageSize })
     rows.value = data.list || []
     total.value = data.total || 0
+    loadError.value = ''
   } catch (e) {
+    loadError.value = e.message || t('common.loadFailed')
     MessagePlugin.error(e.message || t('common.loadFailed'))
   } finally {
     loading.value = false
@@ -143,6 +201,7 @@ const drawer = ref(false)
 const current = ref(null)
 const members = ref([])
 const loadingMembers = ref(false)
+const membersError = ref('')
 const newRid = ref('')
 const memberColumns = computed(() => [
   { colKey: 'rid', title: t('groups.colRid'), width: 170 },
@@ -152,23 +211,36 @@ const memberColumns = computed(() => [
 ])
 
 async function openMembers(row) {
+  if (!row?.guid) {
+    MessagePlugin.warning(t('groups.invalidGuid'))
+    return
+  }
   current.value = row
   drawer.value = true
   await loadMembers()
 }
 async function loadMembers() {
-  if (!current.value) return
+  if (!current.value?.guid) {
+    membersError.value = t('groups.invalidGuid')
+    return
+  }
   loadingMembers.value = true
   try {
     const data = await api.groupMembers(current.value.guid)
     members.value = data.list || []
+    membersError.value = ''
   } catch (e) {
+    membersError.value = e.message || t('groups.loadMembersFailed')
     MessagePlugin.error(e.message || t('groups.loadMembersFailed'))
   } finally {
     loadingMembers.value = false
   }
 }
 async function addMember() {
+  if (!current.value?.guid) {
+    MessagePlugin.warning(t('groups.invalidGuid'))
+    return
+  }
   if (!newRid.value.trim()) return
   try {
     await api.addGroupMembers(current.value.guid, [newRid.value.trim()])
@@ -180,6 +252,10 @@ async function addMember() {
   }
 }
 async function removeMember(row) {
+  if (!current.value?.guid) {
+    MessagePlugin.warning(t('groups.invalidGuid'))
+    return
+  }
   try {
     await api.removeGroupMembers(current.value.guid, [row.rid])
     MessagePlugin.success(t('groups.removedMember'))

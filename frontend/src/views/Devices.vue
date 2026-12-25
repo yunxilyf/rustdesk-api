@@ -29,7 +29,9 @@
         <t-button theme="primary" @click="search">{{ t('common.search') }}</t-button>
       </div>
 
-      <t-table :data="rows" :columns="columns" row-key="rid" :loading="loading" hover size="medium">
+        <InlineError v-if="loadError" :message="loadError" @retry="load" />
+      <div v-if="rows.length || !loadError" class="desktop-table">
+        <t-table :data="rows" :columns="columns" row-key="rid" :loading="loading" hover size="medium">
         <template #online="{ row }">
           <StatusDot :status="row.online ? 'online' : 'offline'" :label="row.online ? t('common.online') : t('common.offline')" />
         </template>
@@ -40,13 +42,6 @@
           <span v-if="row.hostname">{{ row.hostname }}</span>
           <span v-else class="muted">-</span>
         </template>
-        <template #os="{ row }">
-          <OsBadge :os="row.os" />
-        </template>
-        <template #version="{ row }">
-          <t-tag v-if="row.version" variant="light" size="small" class="mono">{{ row.version }}</t-tag>
-          <span v-else class="muted">-</span>
-        </template>
         <template #owner="{ row }">
           <span v-if="row.owner">{{ row.owner }}</span>
           <span v-else class="muted">{{ t('devices.unassigned') }}</span>
@@ -55,17 +50,60 @@
           <span class="num text-secondary">{{ row.update_time || '-' }}</span>
         </template>
         <template #op="{ row }">
-          <t-link theme="primary" @click="openDetail(row)">{{ t('common.detail') }}</t-link>
-          <t-link v-if="isAdmin" theme="primary" class="link-gap" @click="openOwner(row)">{{ t('devices.assignOwner') }}</t-link>
+          <t-button variant="text" theme="primary" size="small" @click="openDetail(row)">{{ t('common.detail') }}</t-button>
+          <t-button v-if="isAdmin" variant="text" theme="primary" size="small" @click="openOwner(row)">
+            {{ t('devices.assignOwner') }}
+          </t-button>
         </template>
-      </t-table>
+        <template #empty>
+          <TableEmpty
+            icon="desktop"
+            :title="filters.keyword || filters.status ? t('devices.emptyFiltered') : t('devices.empty')"
+            :action-text="filters.keyword || filters.status ? t('common.clearFilter') : ''"
+            @action="clearFilters"
+          />
+        </template>
+        </t-table>
+      </div>
+
+      <div v-if="loading && !rows.length" class="mobile-card-list">
+        <div class="mobile-loading"><t-loading size="small" /><span>{{ t('common.loading') }}</span></div>
+      </div>
+      <div v-else-if="rows.length" class="mobile-card-list">
+        <div v-for="row in rows" :key="row.rid" class="mobile-data-card">
+          <div class="mobile-card-head">
+            <StatusDot :status="row.online ? 'online' : 'offline'" :label="row.online ? t('common.online') : t('common.offline')" />
+            <CopyableId :value="row.rid" />
+          </div>
+          <div class="mobile-card-title">{{ row.hostname || '-' }}</div>
+          <div class="mobile-card-meta">
+            <OsBadge :os="row.os" />
+            <span>{{ row.owner || t('devices.unassigned') }}</span>
+            <span class="num text-secondary">{{ row.update_time || '-' }}</span>
+          </div>
+          <div class="mobile-card-actions">
+            <t-button variant="text" theme="primary" size="small" @click="openDetail(row)">{{ t('common.detail') }}</t-button>
+            <t-button v-if="isAdmin" variant="text" theme="primary" size="small" @click="openOwner(row)">
+              {{ t('devices.assignOwner') }}
+            </t-button>
+          </div>
+        </div>
+      </div>
+      <div v-else-if="!loading && !loadError" class="mobile-card-list">
+        <TableEmpty
+          icon="desktop"
+          :title="filters.keyword || filters.status ? t('devices.emptyFiltered') : t('devices.empty')"
+          :action-text="filters.keyword || filters.status ? t('common.clearFilter') : ''"
+          @action="clearFilters"
+        />
+      </div>
 
       <div class="card-footer">
         <t-pagination
           v-model="page.current"
           v-model:page-size="page.pageSize"
           :total="total"
-          :page-size-options="[10, 20, 50]"
+          :page-size-options="[10, 20, 50, 100]"
           @change="load"
         />
       </div>
@@ -168,9 +206,12 @@ import { t } from '../i18n'
 import CopyableId from '../components/CopyableId.vue'
 import OsBadge from '../components/OsBadge.vue'
 import StatusDot from '../components/StatusDot.vue'
+import InlineError from '../components/InlineError.vue'
+import TableEmpty from '../components/TableEmpty.vue'
 
 const isAdmin = computed(() => !!store.user?.is_admin)
 const loading = ref(false)
+const loadError = ref('')
 const rows = ref([])
 const total = ref(0)
 const users = ref([])
@@ -186,13 +227,10 @@ const statusOptions = computed(() => [
 const columns = computed(() => [
   { colKey: 'online', title: t('common.status'), width: 92 },
   { colKey: 'rid', title: t('devices.colRid'), width: 142 },
-  { colKey: 'hostname', title: t('devices.colHostname'), ellipsis: true, minWidth: 126 },
-  { colKey: 'username', title: t('devices.colSysUser'), width: 88, ellipsis: true },
-  { colKey: 'os', title: t('devices.colOs'), ellipsis: true, minWidth: 162 },
-  { colKey: 'version', title: t('devices.colVersion'), width: 82 },
-  { colKey: 'owner', title: t('devices.colOwner'), width: 112, ellipsis: true },
+  { colKey: 'hostname', title: t('devices.colHostname'), ellipsis: true, minWidth: 200 },
+  { colKey: 'owner', title: t('devices.colOwner'), width: 130, ellipsis: true },
   { colKey: 'update_time', title: t('devices.colLastSeen'), width: 184 },
-  { colKey: 'op', title: t('common.actions'), width: isAdmin.value ? 142 : 84 },
+  { colKey: 'op', title: t('common.actions'), width: isAdmin.value ? 154 : 84 },
 ])
 
 const userOptions = computed(() => users.value.map((u) => ({ label: u.display_name || u.username, value: u.id })))
@@ -219,11 +257,13 @@ async function load() {
     })
     rows.value = data.list || []
     total.value = data.total || 0
+    loadError.value = ''
     if (detailRow.value) {
       const updated = rows.value.find((r) => r.rid === detailRow.value.rid)
       if (updated) detailRow.value = updated
     }
   } catch (e) {
+    loadError.value = e.message || t('common.loadFailed')
     MessagePlugin.error(e.message || t('common.loadFailed'))
   } finally {
     loading.value = false
@@ -233,6 +273,12 @@ async function load() {
 function search() {
   page.current = 1
   load()
+}
+
+function clearFilters() {
+  filters.keyword = ''
+  filters.status = ''
+  search()
 }
 
 async function loadUsers() {

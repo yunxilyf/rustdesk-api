@@ -60,12 +60,16 @@ rustdesk-api-server.exe
 | --- | --- | --- |
 | `PORT` | 监听端口 | `21114` |
 | `DATA_DIR` | 数据目录 | 可执行文件旁的 `data/` |
-| `ALLOWED_HOSTS` | 允许的域名/IP，逗号分隔 | `*` |
+| `ALLOWED_HOSTS` | 允许的域名/IP，逗号分隔 | 自动使用本机、探测到的局域网 IP 和主机名（不含 `*`） |
 | `SECRET_KEY` | 密钥，不填则自动生成并保存到 `data/secret_key` | 自动生成 |
 | `ALLOW_REGISTRATION` | 是否允许自助注册 | `0` |
 | `TOKEN_TTL_SECONDS` | 客户端令牌有效期（滑动） | 30 天 |
 | `HTTPS` / `BEHIND_PROXY` | 放在 HTTPS 反向代理后时设为 `1` | `0` |
 | `TRUSTED_PROXY_COUNT` | 多层代理（如 CDN + nginx）时的可信代理跳数 | 自动推导 |
+| `TRUSTED_PROXY_CIDRS` | 可信代理网段，逗号分隔；仅这些来源的 `X-Forwarded-For` 会被采用 | 仅回环与私网 |
+| `SECRET_ENCRYPTION_KEY` | 第三方登录密钥的静态加密主密钥；不填则由 `SECRET_KEY` 派生 | 留空 |
+| `OIDC_CLIENT_FLOW` | 设为 `1` 才启用客户端轮询式第三方登录；控制台网页登录不受此开关影响 | `0` |
+| `SYSTEMINFO_RATE_LIMIT` / `HEARTBEAT_RATE_LIMIT` / `AUDIT_RATE_LIMIT` | 匿名接口每 IP 每分钟上限，`0` 关闭 | `300` / `600` / `300` |
 | `ID_SERVER` | 网页远控信令服务器（IP 填裸 IP 或 `:21116`，不要填 `:21118`；或填显式 `ws(s)://...`） | 当前访问 IP/域名 |
 | `RELAY_SERVER` | 网页远控中继服务器（同机同域一般留空；IP 填裸 IP 或 `:21117`） | 留空 |
 | `API_SERVER` | 网页远控调用的 API 地址 | 当前请求地址 |
@@ -80,7 +84,7 @@ PORT=8080 ./rustdesk-api-server
 
 ## 安全提示
 
-- 首次初始化控制台需要终端打印的「初始化密钥」；密钥保存在 `data/setup_token`（权限 0600），初始化完成后可以删除该文件。
+- 首次初始化控制台需要终端打印的「初始化密钥」；密钥保存在 `data/setup_token`（权限 0600），初始化完成后程序会自动删除该文件。
 - 程序默认监听 `0.0.0.0` 以便局域网客户端连接；如果要暴露到公网，请放在 HTTPS 反向代理之后，并设置 `HTTPS=1`、`BEHIND_PROXY=1`，把 `ALLOWED_HOSTS` 限制为实际域名。
 - `data/` 目录包含数据库、日志与 `secret_key`，请限制目录权限并做好备份。
 - 默认使用 SQLite，适合单机 / 小团队；多实例部署请改用 PostgreSQL（见 `docs/deployment.md`）。

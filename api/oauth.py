@@ -12,6 +12,7 @@
 """
 
 import json
+import logging
 import secrets
 import urllib.error
 import urllib.parse
@@ -20,7 +21,7 @@ import urllib.request
 from django.conf import settings
 from django.utils import timezone
 
-from api import oidc
+from api import oidc, secret_store
 from api.models_pro import OauthProvider, UserOauth
 from api.models_user import UserProfile
 
@@ -35,6 +36,7 @@ DEFAULT_SCOPES = {
     "oidc": "openid profile email",
 }
 SUPPORTED_TYPES = ("github", "google", "oidc")
+logger = logging.getLogger(__name__)
 
 
 def _json_request(url, data=None, headers=None):
@@ -122,10 +124,15 @@ def as_config(provider):
     if not issuer and provider.oauth_type == "google":
         issuer = GOOGLE_ISSUER
     scopes = (provider.scopes or "").strip() or DEFAULT_SCOPES.get(provider.oauth_type, "")
+    try:
+        secret = secret_store.decrypt_secret(provider.client_secret or "").strip()
+    except secret_store.SecretStoreError:
+        logger.warning("OAuth provider %s client_secret cannot be decrypted", provider.op)
+        secret = ""
     return {
         "issuer": issuer,
         "client_id": (provider.client_id or "").strip(),
-        "client_secret": (provider.client_secret or "").strip(),
+        "client_secret": secret,
         "label": provider.label(),
         "scopes": scopes,
     }
@@ -143,6 +150,8 @@ def is_ready(provider):
 
 def login_options():
     """`/api/login-options` 的响应体（数组，元素是字符串）。"""
+    if not getattr(settings, "OIDC_CLIENT_FLOW", False):
+        return []
     rows = providers()
     if not rows:
         return []
@@ -229,13 +238,13 @@ def _github_profile(provider, code, callback):
     }
 
 
-def fetch_claims(provider, code, callback, verifier):
+def fetch_claims(provider, code, callback, verifier, nonce=None):
     """用授权码换回统一格式的用户信息。"""
     if provider.oauth_type == "github":
         return _github_profile(provider, code, callback)
     cfg = _require_ready(provider)
     tokens = oidc.exchange_code(cfg, code, callback, verifier)
-    return oidc.fetch_claims(cfg, tokens)
+    return oidc.fetch_claims(cfg, tokens, nonce=nonce)
 
 
 def _touch_profile(user, claims):
@@ -294,8 +303,12 @@ def resolve_user(provider, claims):
         _touch_profile(user, claims)
         return user
 
-    # 历史单 IdP 部署：账号上可能已写有 oidc_subject，命中后补一条绑定记录。
-    legacy = UserProfile.objects.filter(oidc_subject=openid).first() if openid else None
+    # 历史单 IdP 部署（仅环境变量配置的内置提供方，无数据库主键）：
+    # 账号上可能已写有 oidc_subject，命中后补一条绑定记录。数据库中的其他提供方
+    # 绝不能凭同一 subject 接管既有账号。
+    legacy = None
+    if getattr(provider, "pk", None) is None:
+        legacy = UserProfile.objects.filter(oidc_subject=openid).first()
     if legacy is not None:
         if not legacy.is_active:
             raise oidc.OidcError("该账号已被禁用")
@@ -310,8 +323,11 @@ def resolve_user(provider, claims):
         # 只有「邮箱确实命中本地账号」时才要求身份提供方已验证邮箱；否则照常走
         # 自动注册（GitHub 不保证 /user 返回的邮箱一定 verified，直接拒绝会让
         # 这类用户既不能关联也不能注册）。
-        existing = UserProfile.objects.filter(email__iexact=email).order_by("id").first()
+        matches = list(UserProfile.objects.filter(email__iexact=email).order_by("id")[:2])
+        existing = matches[0] if matches else None
         if existing is not None:
+            if len(matches) > 1:
+                raise oidc.OidcError("该邮箱对应多个本地账号，无法自动关联，请联系管理员处理。")
             if not email_verified:
                 raise oidc.OidcError("身份提供方未确认该邮箱归属，无法关联本地账号。")
             if not existing.is_active:
@@ -340,11 +356,11 @@ def complete_login(provider, row, code):
     from api import client_auth
 
     callback = oidc.redirect_uri(as_config(provider), row.api_domain)
-    claims = fetch_claims(provider, code, callback, row.code_verifier)
+    claims = fetch_claims(provider, code, callback, row.code_verifier, nonce=row.state)
     user = resolve_user(provider, claims)
     token = client_auth.issue_token(user, row.rid, row.uuid)
     row.completed_at = timezone.now()
-    row.access_token = token.access_token
+    row.access_token = secret_store.encrypt_secret(token.access_token)
     row.user = user
     row.save(update_fields=["completed_at", "access_token", "user"])
     return user, token
@@ -353,7 +369,7 @@ def complete_login(provider, row, code):
 def complete_console_login(provider, row, code):
     """控制台回调收尾：换 token、解析账号；不签发客户端令牌，由视图建立会话。"""
     callback = oidc.redirect_uri(as_config(provider), row.api_domain)
-    claims = fetch_claims(provider, code, callback, row.code_verifier)
+    claims = fetch_claims(provider, code, callback, row.code_verifier, nonce=row.state)
     user = resolve_user(provider, claims)
     row.completed_at = timezone.now()
     row.user = user
@@ -363,6 +379,10 @@ def complete_console_login(provider, row, code):
 
 def public_provider(provider):
     """控制台展示用：不回传密钥。"""
+    try:
+        has_secret = bool(secret_store.decrypt_secret(provider.client_secret or "").strip())
+    except secret_store.SecretStoreError:
+        has_secret = False
     return {
         "op": provider.op,
         "name": provider.name,
@@ -374,5 +394,5 @@ def public_provider(provider):
         "pkce_enable": provider.pkce_enable,
         "enabled": provider.enabled,
         "sort": provider.sort,
-        "has_secret": bool((provider.client_secret or "").strip()),
+        "has_secret": has_secret,
     }

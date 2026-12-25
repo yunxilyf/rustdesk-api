@@ -15,7 +15,7 @@ import urllib.request
 import uuid as uuidlib
 
 from django.conf import settings
-from django.contrib.auth import authenticate
+from django.contrib.auth import authenticate, update_session_auth_hash
 from django.contrib.auth import login as auth_login
 from django.contrib.auth import logout as auth_logout
 from django.contrib.auth.password_validation import validate_password
@@ -28,7 +28,7 @@ from django.utils import timezone
 from django.utils.crypto import constant_time_compare
 from django.views.decorators.csrf import ensure_csrf_cookie
 
-from api import throttle, views_pro
+from api import secret_store, throttle, views_pro
 from api.models_pro import (
     AddressBook,
     AddressBookPeer,
@@ -150,7 +150,7 @@ def _my_rids(user):
     """返回用户名下的 rid 列表；管理员返回 None 表示不限。"""
     if user.is_admin:
         return None
-    return views_pro.owned_device_ids(user)
+    return views_pro.owned_device_ids(user).values_list("rid", flat=True)
 
 
 def _device_owner_map():
@@ -354,11 +354,12 @@ def console_login(request):
     password = data.get("password") or ""
     if not username or not password:
         return _fail("请输入用户名和密码")
-    if throttle.blocked("console", request, username):
+    if throttle.blocked("console", request, username) or throttle.ip_blocked("console", request):
         return _fail("尝试次数过多，请稍后再试", 429)
     user = authenticate(request, username=username, password=password)
     if user is None:
         throttle.fail("console", request, username)
+        throttle.ip_fail("console", request)
         return _fail("用户名或密码错误")
     throttle.reset("console", request, username)
     if not user.is_active:
@@ -502,6 +503,8 @@ def console_password(request):
     user.set_password(new)
     user.save(update_fields=["password"])
     RustDeskToken.objects.filter(uid=user.pk).delete()
+    # 改密会让当前会话的 auth hash 失效；保留本浏览器登录态，其他会话仍全部失效。
+    update_session_auth_hash(request, user)
     return _ok()
 
 
@@ -692,6 +695,16 @@ def _visible_abs(user):
     if not user.is_admin:
         qs = qs.filter(Q(owner=user) | Q(rule__gt=0))
     return qs.order_by("is_personal", "-updated_at")
+
+
+def _visible_rids(user):
+    """当前用户可操作的 rid：名下设备 + 可见地址簿中的联系人。"""
+    if user.is_admin:
+        return None
+    rids = set(RustDeskPeer.objects.filter(uid=str(user.pk)).values_list("rid", flat=True))
+    ab_ids = _visible_abs(user).values_list("id", flat=True)
+    rids.update(AddressBookPeer.objects.filter(ab_id__in=ab_ids).values_list("rid", flat=True))
+    return rids
 
 
 def _ab_for_write(user, guid):
@@ -937,6 +950,9 @@ def groups(request):
 @login_required_json
 def group_detail(request, guid):
     user = request.console_user
+    guid = (guid or "").strip()
+    if not guid:
+        return _fail("分组标识缺失", 404)
     group = DeviceGroup.objects.filter(guid=guid).first()
     if group is None:
         return _fail("分组不存在", 404)
@@ -966,6 +982,9 @@ def group_detail(request, guid):
 @login_required_json
 def group_members(request, guid):
     user = request.console_user
+    guid = (guid or "").strip()
+    if not guid:
+        return _fail("分组标识缺失", 404)
     group = DeviceGroup.objects.filter(guid=guid).first()
     if group is None:
         return _fail("分组不存在", 404)
@@ -973,8 +992,9 @@ def group_members(request, guid):
         return _fail("无权限", 403)
     if request.method == "GET":
         rows = []
+        ab_ids = _visible_abs(user).values_list("id", flat=True)
         for member in group.members.all():
-            peer = AddressBookPeer.objects.filter(rid=member.rid).first()
+            peer = AddressBookPeer.objects.filter(ab_id__in=ab_ids, rid=member.rid).order_by("id").first()
             rows.append(
                 {
                     "rid": member.rid,
@@ -984,7 +1004,11 @@ def group_members(request, guid):
             )
         return JsonResponse({"total": len(rows), "list": rows})
     if request.method == "POST":
-        for rid in _json_body(request).get("rids") or []:
+        rids = [str(rid).strip() for rid in (_json_body(request).get("rids") or []) if str(rid).strip()]
+        allowed = _visible_rids(user)
+        if allowed is not None and any(rid not in allowed for rid in rids):
+            return _fail("设备不在可见范围", 403)
+        for rid in rids:
             DeviceGroupPeer.objects.get_or_create(group=group, rid=rid)
         return _ok()
     if request.method == "DELETE":
@@ -1006,9 +1030,9 @@ def _duration(start, end):
 def conn_logs(request):
     user = request.console_user
     qs = ConnLog.objects.all()
-    rids = _my_rids(user)
-    if rids is not None:
-        qs = qs.filter(Q(rid__in=rids) | Q(from_id__in=rids))
+    own_rids = None if user.is_admin else set(_my_rids(user))
+    if own_rids is not None:
+        qs = qs.filter(Q(rid__in=own_rids) | Q(from_id__in=own_rids))
     keyword = (request.GET.get("keyword") or "").strip()
     if keyword:
         qs = qs.filter(
@@ -1026,14 +1050,18 @@ def conn_logs(request):
     qs = qs.order_by("-conn_start")
 
     def ser(log):
-        peer = RustDeskPeer.objects.filter(rid=log.rid).first()
+        def alias_for(rid):
+            if not rid or (own_rids is not None and rid not in own_rids):
+                return ""
+            return RustDeskPeer.objects.filter(rid=rid).values_list("alias", flat=True).first() or ""
+
         return {
             "id": log.id,
             "from_ip": log.from_ip or "",
             "from_id": log.from_id or "",
-            "from_alias": (peer.alias if peer else "") or "",
+            "from_alias": alias_for(log.from_id),
             "rid": log.rid or "",
-            "alias": (peer.alias if peer else "") or "",
+            "alias": alias_for(log.rid),
             "conn_start": _fmt(log.conn_start),
             "conn_end": _fmt(log.conn_end),
             "duration": _duration(log.conn_start, log.conn_end),
@@ -1154,7 +1182,7 @@ def _oidc_settings_payload(request):
 
 def _save_oauth_providers(items):
     """按提交的列表整体同步登录方式；返回错误文案，成功返回 None。"""
-    from api import oauth
+    from api import oauth, oidc
 
     if not isinstance(items, list):
         return "oidc.providers 必须是数组"
@@ -1176,8 +1204,11 @@ def _save_oauth_providers(items):
         if oauth_type not in oauth.SUPPORTED_TYPES:
             return "不支持的登录类型：{}".format(oauth_type)
         issuer = str(item.get("issuer") or "").strip().rstrip("/")[:255]
-        if issuer and not issuer.startswith(("http://", "https://")):
-            return "issuer 必须是 http(s) 地址"
+        if issuer:
+            try:
+                oidc.validate_url(issuer)
+            except oidc.OidcError as exc:
+                return "{} 的 issuer 非法：{}".format(op, exc)
         if oauth_type in ("oidc", "google") and not issuer:
             return "{} 缺少 issuer".format(op)
         client_id = str(item.get("client_id") or "").strip()[:255]
@@ -1207,7 +1238,8 @@ def _save_oauth_providers(items):
     for item in normalized:
         if not item["secret"] and not item["clear_secret"]:
             current = existing.get(item["op"])
-            if current is None or not (current.client_secret or "").strip():
+            current_ready = current is not None and bool(oauth.as_config(current).get("client_secret"))
+            if not current_ready:
                 return "{} 缺少 client_secret".format(item["op"])
     with transaction.atomic():
         for item in normalized:
@@ -1222,7 +1254,7 @@ def _save_oauth_providers(items):
             row.enabled = item["enabled"]
             row.sort = item["sort"]
             if item["secret"]:
-                row.client_secret = item["secret"]
+                row.client_secret = secret_store.encrypt_secret(item["secret"])
             elif item["clear_secret"]:
                 row.client_secret = ""
             row.save()
@@ -1231,13 +1263,12 @@ def _save_oauth_providers(items):
     return None
 
 
+@login_required_json
 def console_settings(request):
     """GET 读取公开设置（登录用户）；PUT 管理员修改（注册开关 + OIDC）。"""
     from api.settings_store import allow_registration, set_setting
 
-    user = _current_user(request)
-    if user is None:
-        return _fail("未登录", 401)
+    user = request.console_user
     if request.method == "GET":
         data = {"ok": True, "allow_registration": allow_registration(), "is_admin": bool(user.is_admin)}
         if user.is_admin:
@@ -1267,9 +1298,14 @@ def console_settings(request):
             else:
                 # 兼容旧版单 IdP 配置（仅在数据库无 provider 时作为回退生效）。
                 if "issuer" in oidc_data:
+                    from api import oidc
+
                     issuer = str(oidc_data.get("issuer") or "").strip().rstrip("/")[:255]
-                    if issuer and not issuer.startswith(("http://", "https://")):
-                        return _fail("OIDC issuer 必须是 http(s) 地址")
+                    if issuer:
+                        try:
+                            oidc.validate_url(issuer)
+                        except oidc.OidcError as exc:
+                            return _fail("OIDC issuer 非法：{}".format(exc))
                     set_setting("oidc_issuer", issuer)
                 if "client_id" in oidc_data:
                     set_setting("oidc_client_id", str(oidc_data.get("client_id") or "").strip()[:255])

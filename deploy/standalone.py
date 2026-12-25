@@ -35,6 +35,45 @@ def _has_desktop() -> bool:
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
+def _default_allowed_hosts() -> str:
+    """独立包默认只接受本机、探测到的局域网 IP 与本机主机名，避免任意 Host 被反射。"""
+    import socket
+
+    hosts = ["127.0.0.1", "localhost", "[::1]"]
+    lan_ip = _lan_ip()
+    if lan_ip:
+        hosts.append(lan_ip)
+        if ":" in lan_ip:
+            hosts.append(f"[{lan_ip}]")
+    try:
+        hostname = socket.gethostname().strip()
+    except OSError:
+        hostname = ""
+    if hostname:
+        hosts.extend([hostname, f"{hostname}.local"])
+    return ",".join(dict.fromkeys(hosts))
+
+
+def _read_or_create_secret(path: Path, factory) -> str:
+    """原子创建 0600 密钥文件；并发首启时只接受先写入磁盘的那一份。"""
+    for _attempt in range(3):
+        try:
+            existing = path.read_text(encoding="utf-8").strip()
+            if existing:
+                return existing
+        except OSError:
+            pass
+        value = factory()
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(value + "\n")
+        return value
+    raise SystemExit(f"[rustdesk-api] 无法读取或创建密钥文件 {path}，请检查数据目录权限。")
+
+
 def _app_home() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
@@ -104,34 +143,18 @@ def _prepare_environment(home: Path) -> Path:
     os.environ["DATA_DIR"] = str(data_dir)
     os.environ.setdefault("WEBCLIENT_ROOT", str(_ensure_webclient(home, data_dir)))
 
-    # 独立运行时默认允许局域网访问；可用 .env 覆盖为具体域名。
-    os.environ.setdefault("ALLOWED_HOSTS", "*")
+    # 独立运行时默认允许本机与探测到的局域网地址；可用 .env 覆盖为具体域名。
+    os.environ.setdefault("ALLOWED_HOSTS", _default_allowed_hosts())
 
     if not os.environ.get("SECRET_KEY"):
         key_file = data_dir / "secret_key"
-        if key_file.exists():
-            key = key_file.read_text(encoding="utf-8").strip()
-        else:
-            key = secrets.token_urlsafe(50)
-            key_file.write_text(key + "\n", encoding="utf-8")
-            try:
-                key_file.chmod(0o600)
-            except OSError:
-                pass
+        key = _read_or_create_secret(key_file, lambda: secrets.token_urlsafe(50))
         os.environ["SECRET_KEY"] = key
 
     # 首次初始化需要部署密钥，避免同一局域网内他人抢先创建管理员。
     if not os.environ.get("WEB_SETUP_TOKEN"):
         token_file = data_dir / "setup_token"
-        if token_file.exists():
-            token = token_file.read_text(encoding="utf-8").strip()
-        else:
-            token = secrets.token_urlsafe(32)
-            token_file.write_text(token + "\n", encoding="utf-8")
-            try:
-                token_file.chmod(0o600)
-            except OSError:
-                pass
+        token = _read_or_create_secret(token_file, lambda: secrets.token_urlsafe(32))
         os.environ["WEB_SETUP_TOKEN"] = token
 
     return home
@@ -188,6 +211,13 @@ def main() -> int:
             needs_setup = not apps.get_model("api", "UserProfile").objects.exists()
         except Exception:
             needs_setup = False
+        if not needs_setup:
+            # 初始化完成后不再保留部署密钥文件，也不把旧密钥继续留在环境里。
+            try:
+                (Path(os.environ["DATA_DIR"]) / "setup_token").unlink(missing_ok=True)
+            except OSError:
+                pass
+            os.environ.pop("WEB_SETUP_TOKEN", None)
         if needs_setup:
             lines.append(f"  初始化密钥：      {os.environ.get('WEB_SETUP_TOKEN', '')}")
         lines += [

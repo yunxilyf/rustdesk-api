@@ -42,7 +42,7 @@
 校验失败返回 400 + `{ok:false, msg}`，文案：`oidc.providers 必须是数组`、
 `每个登录方式必须是对象`、`登录方式缺少 op`、`登录方式 op 重复：<op>`、
 `登录方式 op 只能包含字母、数字、下划线和短横线：<op>`、`不支持的登录类型：<type>`、
-`issuer 必须是 http(s) 地址`、`<op> 缺少 issuer`、`<op> 缺少 client_id`、`<op> 缺少 client_secret`。
+`issuer 必须是 HTTPS 地址`（仅 `DEBUG=1` 时本机回环地址可用 `http://`）、`<op> 缺少 issuer`、`<op> 缺少 client_id`、`<op> 缺少 client_secret`。
 
 `op` 是账号绑定的键，保存后不应再改（控制台对已保存的记录禁用了该输入框）；
 提交列表里没有的登录方式会被删除，`providers: []` 等于清空全部配置。

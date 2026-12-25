@@ -41,7 +41,13 @@
           {{ appVersion ? `v${appVersion}` : 'RustDesk API' }}
         </span>
         <t-tooltip :content="collapsed ? t('nav.expandSidebar') : t('nav.collapseSidebar')" placement="right">
-          <t-button variant="text" shape="square" size="small" @click="toggleCollapsed">
+          <t-button
+            variant="text"
+            shape="square"
+            size="small"
+            :aria-label="collapsed ? t('nav.expandSidebar') : t('nav.collapseSidebar')"
+            @click="toggleCollapsed"
+          >
             <template #icon><t-icon :name="collapsed ? 'menu-unfold' : 'menu-fold'" /></template>
           </t-button>
         </t-tooltip>
@@ -51,7 +57,13 @@
     <t-layout class="app-main">
       <t-header class="app-header">
         <div class="header-left">
-          <t-button class="mobile-menu-btn" variant="text" shape="square" @click="mobileNavOpen = true">
+          <t-button
+            class="mobile-menu-btn"
+            variant="text"
+            shape="square"
+            :aria-label="t('nav.openMenu')"
+            @click="mobileNavOpen = true"
+          >
             <template #icon><t-icon name="menu" /></template>
           </t-button>
           <div class="crumb">
@@ -67,7 +79,7 @@
               variant="text"
               shape="square"
               class="header-icon-btn"
-              aria-label="Language"
+              :aria-label="t('lang.switchTooltip', { label: currentLangLabel })"
               :title="t('lang.switchTooltip', { label: currentLangLabel })"
             >
               <template #icon><t-icon name="translate" /></template>
@@ -92,11 +104,11 @@
           <t-tag v-else theme="default" variant="light" size="small" class="role-tag">{{ t('common.user') }}</t-tag>
 
           <t-dropdown :options="userOptions" trigger="click" @click="onUserAction">
-            <span class="user-chip">
+            <button type="button" class="user-chip">
               <UserAvatar :name="displayName" :size="26" />
               <span class="user-name">{{ displayName }}</span>
               <t-icon name="chevron-down" size="15px" class="muted" />
-            </span>
+            </button>
           </t-dropdown>
         </div>
       </t-header>
@@ -133,16 +145,12 @@
               {{ item.title }}
             </t-menu-item>
           </t-menu-group>
-          <t-menu-group :title="t('nav.sections.tools')">
-            <t-menu-item value="/web/" class="menu-item-web">
-              <template #icon><t-icon name="internet" /></template>
-              <span class="menu-web-label">
-                <span>{{ t('nav.webClient') }}</span>
-                <t-icon name="jump" size="13px" class="menu-web-jump" />
-              </span>
-            </t-menu-item>
-          </t-menu-group>
         </t-menu>
+        <button type="button" class="mobile-web-cta" @click="onMobileNav('/web/')">
+          <t-icon name="internet" />
+          <span>{{ t('nav.webClient') }}</span>
+          <t-icon name="jump" size="13px" class="menu-web-jump" />
+        </button>
       </div>
     </t-drawer>
   </t-layout>
@@ -155,11 +163,10 @@ import { api } from '../api'
 import { clearUser, store } from '../store'
 import { setThemeMode, themeState } from '../theme'
 import { LOCALES, i18nState, setLocale, t } from '../i18n'
+import { AUTH_CHANNEL_NAME, AUTH_LOGOUT_STORAGE_KEY, broadcastAuthLogout, clearWebClientSession } from '../webclient'
 import UserAvatar from '../components/UserAvatar.vue'
 import logo from '../assets/logo-128.png'
 
-const AUTH_CHANNEL_NAME = 'rustdesk-auth'
-const AUTH_LOGOUT_STORAGE_KEY = 'rd:auth_logout'
 const SIDEBAR_COLLAPSED_KEY = 'rd:sidebar_collapsed'
 const GROUP_ORDER = ['workspace', 'assets', 'audit', 'system']
 
@@ -301,39 +308,6 @@ const themeOptions = computed(() => {
 
 function onThemeAction({ value }) {
   setThemeMode(value)
-}
-
-function clearWebClientSession() {
-  try {
-    const raw = window.localStorage.getItem('rd:local')
-    if (!raw) return
-    const data = JSON.parse(raw)
-    if (!data || typeof data !== 'object') return
-    delete data.access_token
-    delete data.user_info
-    delete data.verifier
-    window.localStorage.setItem('rd:local', JSON.stringify(data))
-  } catch (e) {
-    /* 忽略 localStorage 不可用或格式异常 */
-  }
-}
-
-function broadcastAuthLogout() {
-  const ts = Date.now()
-  try {
-    window.localStorage.setItem(AUTH_LOGOUT_STORAGE_KEY, String(ts))
-  } catch (e) {
-    /* ignore */
-  }
-  if (typeof window.BroadcastChannel === 'function') {
-    try {
-      const ch = new window.BroadcastChannel(AUTH_CHANNEL_NAME)
-      ch.postMessage({ type: 'logout', ts })
-      ch.close()
-    } catch (e) {
-      /* ignore */
-    }
-  }
 }
 
 function onMenuChange(value) {
@@ -615,12 +589,20 @@ async function onUserAction({ value }) {
   padding: 4px 10px 4px 4px;
   border-radius: 999px;
   border: 1px solid transparent;
+  background: transparent;
+  color: inherit;
+  font: inherit;
   transition: background-color 0.14s ease, border-color 0.14s ease;
 }
 
 .user-chip:hover {
   background: var(--app-surface-hover);
   border-color: var(--app-border);
+}
+
+.user-chip:focus-visible {
+  outline: 2px solid var(--td-brand-color);
+  outline-offset: 2px;
 }
 
 .user-name {
@@ -642,7 +624,18 @@ async function onUserAction({ value }) {
   display: flex;
   flex-direction: column;
   height: 100%;
+  min-width: 0;
+  overflow-x: hidden;
+  overflow-y: hidden;
   margin: -24px;
+}
+
+.mobile-menu {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
 }
 
 .mobile-menu :deep(.t-menu) {
@@ -660,8 +653,8 @@ async function onUserAction({ value }) {
 .mobile-menu :deep(.t-menu__item) {
   border-radius: 8px;
   margin-bottom: 2px;
-  height: 38px;
-  line-height: 38px;
+  height: 44px;
+  line-height: 44px;
 }
 
 .mobile-menu :deep(.menu-item-web) {
@@ -669,6 +662,25 @@ async function onUserAction({ value }) {
   border: 1px solid var(--app-web-cta-border);
   color: var(--td-brand-color);
   margin-top: 4px;
+}
+
+.mobile-web-cta {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex: none;
+  min-height: 44px;
+  margin: 8px 12px 12px;
+  border: 1px solid var(--app-web-cta-border);
+  border-radius: 8px;
+  background: var(--app-web-cta-bg);
+  color: var(--td-brand-color);
+  font: inherit;
+  cursor: pointer;
 }
 
 .mobile-menu.t-menu--dark :deep(.t-menu__item.t-is-active) {
@@ -697,6 +709,22 @@ async function onUserAction({ value }) {
   .crumb-group,
   .crumb-sep {
     display: none;
+  }
+}
+
+@media (max-width: 600px) {
+  .user-name {
+    display: none;
+  }
+
+  .header-right {
+    gap: 2px;
+  }
+
+  .crumb-current {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 }
 </style>

@@ -5,6 +5,7 @@ from django.contrib import auth
 from django.contrib.auth.hashers import make_password
 from django.http import HttpResponseRedirect, JsonResponse
 from django.utils.translation import gettext as _
+from django.views.decorators.csrf import csrf_protect
 
 from api import throttle
 from api.models import UserProfile
@@ -85,6 +86,7 @@ def user_register(request):
     return JsonResponse(result)
 
 
+@csrf_protect
 def user_logout(request):
     revoke_web_token(request)
     auth.logout(request)

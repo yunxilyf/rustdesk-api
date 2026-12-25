@@ -33,6 +33,17 @@ from api.tag_colors import normalize_color
 from . import client_auth, throttle, views_pro, webclient
 
 
+def _rate_limited(scope, request, setting_name, default, window=60):
+    """匿名接口的来源 IP 固定窗口限流；上限 <=0 时关闭。"""
+    limit = getattr(settings, setting_name, default)
+    if limit <= 0:
+        return False
+    if throttle.too_many(scope, request, limit, window):
+        return True
+    throttle.hit(scope, request, window)
+    return False
+
+
 def login(request):
     result = {}
     if request.method != "POST":
@@ -57,11 +68,12 @@ def login(request):
         return JsonResponse({"error": _("登录字段格式错误")}, status=400)
     if not isinstance(auto_login, bool) or len(rid) > 16 or len(uuid) > 60 or len(login_type) > 20:
         return JsonResponse({"error": _("登录字段过长")}, status=400)
-    if throttle.blocked("api", request, username):
+    if throttle.blocked("api", request, username) or throttle.ip_blocked("api", request):
         return JsonResponse({"error": _("尝试次数过多，请稍后再试。")}, status=429)
     user = auth.authenticate(username=username, password=password)
     if not user:
         throttle.fail("api", request, username)
+        throttle.ip_fail("api", request)
         result["error"] = _("帐号或密码错误！请重试，多次重试后将被锁定IP！")
         return JsonResponse(result)
     throttle.reset("api", request, username)
@@ -221,6 +233,8 @@ def sysinfo(request):
     """POST /api/sysinfo，成功必须返回字面量 SYSINFO_UPDATED。"""
     if request.method != "POST":
         return HttpResponse(status=405)
+    if _rate_limited("sysinfo", request, "SYSTEMINFO_RATE_LIMIT", 300):
+        return HttpResponse("TOO_MANY_REQUESTS", status=429)
 
     try:
         postdata = json.loads(request.body.decode() or "{}")
@@ -299,7 +313,7 @@ def _apply_presets(rid, uuid, postdata):
     if user is None:
         return
 
-    ab_name = str(postdata.get("preset-address-book-name", "")).strip()
+    ab_name = str(postdata.get("preset-address-book-name", "")).strip()[:64]
     if ab_name:
         ab_obj = AddressBook.objects.filter(owner=user, name=ab_name, is_personal=False).order_by("id").first()
         if ab_obj is None:
@@ -313,12 +327,12 @@ def _apply_presets(rid, uuid, postdata):
         if tag:
             tag = tag[:60]
             AddressBookTag.objects.get_or_create(ab=ab_obj, name=tag)
-            existing = [t for t in (peer.tags or "").split(",") if t]
+            existing = [t for t in (peer.tags or "").split(",") if t][:15]
             if tag not in existing:
                 peer.tags = ",".join(existing + [tag])
         alias = str(postdata.get("preset-address-book-alias", "")).strip()
         if alias:
-            peer.alias = alias
+            peer.alias = alias[:128]
         password = str(postdata.get("preset-address-book-password", "")).strip()
         if password:
             if ab_obj.is_personal:
@@ -330,7 +344,7 @@ def _apply_presets(rid, uuid, postdata):
             peer.note = note[:200]
         peer.save()
 
-    group_name = str(postdata.get("preset-device-group-name", "")).strip()
+    group_name = str(postdata.get("preset-device-group-name", "")).strip()[:64]
     if group_name:
         group = DeviceGroup.objects.filter(owner=user, name=group_name).first()
         if group is None:
@@ -354,6 +368,8 @@ def heartbeat(request):
     """
     if request.method != "POST":
         return HttpResponse(status=405)
+    if _rate_limited("heartbeat", request, "HEARTBEAT_RATE_LIMIT", 600):
+        return JsonResponse({"error": _("请求过于频繁，请稍后再试")}, status=429)
     try:
         postdata = json.loads(request.body.decode() or "{}")
     except (ValueError, UnicodeDecodeError):
@@ -390,6 +406,8 @@ def audit(request, kind=None):
     """POST /api/audit[/conn|/file|/alarm]"""
     if request.method != "POST":
         return HttpResponse(status=405)
+    if _rate_limited("audit", request, "AUDIT_RATE_LIMIT", 300):
+        return JsonResponse({"error": _("请求过于频繁，请稍后再试")}, status=429)
     try:
         postdata = json.loads(request.body.decode() or "{}")
     except ValueError:

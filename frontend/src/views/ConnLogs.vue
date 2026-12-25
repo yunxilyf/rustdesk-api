@@ -29,6 +29,8 @@
         <t-button theme="primary" @click="search">{{ t('common.search') }}</t-button>
       </div>
 
+      <InlineError v-if="loadError" :message="loadError" @retry="load" />
+      <div v-if="rows.length || !loadError" class="desktop-table">
       <t-table :data="rows" :columns="columns" row-key="id" :loading="loading" hover size="medium">
         <template #from_ip="{ row }">
           <span v-if="row.from_ip" class="mono text-secondary">{{ row.from_ip }}</span>
@@ -55,7 +57,51 @@
           <span v-if="row.note">{{ row.note }}</span>
           <span v-else class="muted">-</span>
         </template>
+        <template #empty>
+          <TableEmpty
+            icon="history"
+            :title="filters.keyword || filters.range?.length ? t('connLogs.emptyFiltered') : t('connLogs.empty')"
+            :action-text="filters.keyword || filters.range?.length ? t('common.clearFilter') : ''"
+            @action="clearFilters"
+          />
+        </template>
       </t-table>
+      </div>
+
+      <div v-if="loading && !rows.length" class="mobile-card-list">
+        <div class="mobile-loading"><t-loading size="small" /><span>{{ t('common.loading') }}</span></div>
+      </div>
+      <div v-else-if="rows.length" class="mobile-card-list">
+        <div v-for="row in rows" :key="row.id" class="mobile-data-card">
+          <div class="flow-cell mobile-flow">
+            <span class="mobile-flow-part">
+              <span class="mobile-flow-label">{{ t('connLogs.fromLabel') }}</span>
+              <CopyableId :value="row.from_id" dim />
+            </span>
+            <span class="flow-arrow"><t-icon name="arrow-right" size="13px" /></span>
+            <span class="mobile-flow-part">
+              <span class="mobile-flow-label">{{ t('connLogs.toLabel') }}</span>
+              <CopyableId :value="row.rid" />
+            </span>
+          </div>
+          <div class="mobile-card-meta">
+            <span class="num">{{ row.conn_start || '-' }}</span>
+            <StatusDot v-if="!row.conn_end" status="active" :label="t('common.inProgress')" />
+            <StatusDot v-else status="neutral" :label="t('common.ended')" :pulse="false" />
+            <span class="mono">{{ row.duration || '-' }}</span>
+          </div>
+          <div v-if="row.from_ip" class="mobile-card-meta mono">{{ row.from_ip }}</div>
+          <div v-if="row.note" class="mobile-card-meta">{{ row.note }}</div>
+        </div>
+      </div>
+      <div v-else-if="!loading && !loadError" class="mobile-card-list">
+        <TableEmpty
+          icon="history"
+          :title="filters.keyword || filters.range?.length ? t('connLogs.emptyFiltered') : t('connLogs.empty')"
+          :action-text="filters.keyword || filters.range?.length ? t('common.clearFilter') : ''"
+          @action="clearFilters"
+        />
+      </div>
 
       <div class="card-footer">
         <t-pagination
@@ -77,18 +123,21 @@ import { api } from '../api'
 import { t } from '../i18n'
 import CopyableId from '../components/CopyableId.vue'
 import StatusDot from '../components/StatusDot.vue'
+import InlineError from '../components/InlineError.vue'
+import TableEmpty from '../components/TableEmpty.vue'
 
 const rows = ref([])
 const total = ref(0)
 const loading = ref(false)
+const loadError = ref('')
 const filters = reactive({ keyword: '', range: [] })
 const page = reactive({ current: 1, pageSize: 20 })
 
 const columns = computed(() => [
   { colKey: 'from_ip', title: t('connLogs.colSourceIp'), width: 136 },
-  { colKey: 'flow', title: t('connLogs.colFlow'), minWidth: 276 },
-  { colKey: 'conn_start', title: t('connLogs.colStart'), width: 186 },
-  { colKey: 'conn_end', title: t('connLogs.colEndStatus'), width: 186 },
+  { colKey: 'flow', title: t('connLogs.colFlow'), minWidth: 300 },
+  { colKey: 'conn_start', title: t('connLogs.colStart'), width: 176 },
+  { colKey: 'conn_end', title: t('connLogs.colEndStatus'), width: 176 },
   { colKey: 'duration', title: t('connLogs.colDuration'), width: 96 },
   { colKey: 'note', title: t('common.note'), ellipsis: true },
 ])
@@ -106,7 +155,9 @@ async function load() {
     })
     rows.value = data.list || []
     total.value = data.total || 0
+    loadError.value = ''
   } catch (e) {
+    loadError.value = e.message || t('common.loadFailed')
     MessagePlugin.error(e.message || t('common.loadFailed'))
   } finally {
     loading.value = false
@@ -116,6 +167,12 @@ async function load() {
 function search() {
   page.current = 1
   load()
+}
+
+function clearFilters() {
+  filters.keyword = ''
+  filters.range = []
+  search()
 }
 
 onMounted(load)

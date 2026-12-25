@@ -22,6 +22,9 @@ if DATA_DIR != BASE_DIR:
 DEBUG = env_bool("DEBUG", False)
 
 SECRET_KEY = env_str("SECRET_KEY")
+# 可选：第三方登录密钥的静态加密主密钥。未设置时由 SECRET_KEY 派生；
+# 更换主密钥会导致既有密文无法解密，需要重新录入 OAuth/OIDC 客户端密钥。
+SECRET_ENCRYPTION_KEY = env_str("SECRET_ENCRYPTION_KEY", "")
 if DEBUG and not SECRET_KEY:
     SECRET_KEY = get_random_secret_key()
 elif not DEBUG and not is_valid_secret_key(SECRET_KEY):
@@ -57,6 +60,12 @@ PASSWORD_VALIDATION = env_bool("PASSWORD_VALIDATION", True)
 # 登录失败节流：窗口内失败次数达到上限后锁定该 IP+账号
 LOGIN_MAX_ATTEMPTS = env_int("LOGIN_MAX_ATTEMPTS", 8)
 LOGIN_LOCK_SECONDS = env_int("LOGIN_LOCK_SECONDS", 300)
+# 同一来源 IP 跨用户名失败总上限，防止换账号名绕过单账号锁定。
+LOGIN_IP_MAX_ATTEMPTS = max(1, env_int("LOGIN_IP_MAX_ATTEMPTS", 30))
+# 匿名/半匿名客户端接口按来源 IP 的每分钟上限（<=0 关闭对应限流）。
+SYSTEMINFO_RATE_LIMIT = env_int("SYSTEMINFO_RATE_LIMIT", 300)
+HEARTBEAT_RATE_LIMIT = env_int("HEARTBEAT_RATE_LIMIT", 600)
+AUDIT_RATE_LIMIT = env_int("AUDIT_RATE_LIMIT", 300)
 # 心跳写放大控制：设备在线时间戳最多每 N 秒写一次；token 只在剩余不足 M 秒时续期。
 # 这两个值直接决定「每台设备每分钟的写库次数」，是支撑大规模设备的关键参数。
 HEARTBEAT_DEVICE_TOUCH_SECONDS = env_int("HEARTBEAT_DEVICE_TOUCH_SECONDS", 120)
@@ -80,6 +89,9 @@ OIDC_USERNAME_CLAIM = env_str("OIDC_USERNAME_CLAIM", "preferred_username")
 OIDC_AUTO_CREATE = env_bool("OIDC_AUTO_CREATE", True)
 OIDC_MAX_PER_HOUR = env_int("OIDC_MAX_PER_HOUR", 60)
 OIDC_ALLOW_EMAIL_LINK = env_bool("OIDC_ALLOW_EMAIL_LINK", False)
+# 官方客户端轮询把 state 当作取令牌凭据，无法确认轮询方与完成登录的浏览器一致；
+# 默认关闭客户端流程，只保留带 HttpOnly cookie 绑定的控制台登录。
+OIDC_CLIENT_FLOW = env_bool("OIDC_CLIENT_FLOW", False)
 SETUP_MAX_PER_HOUR = env_int("SETUP_MAX_PER_HOUR", 10)
 # 「设备在线」判定窗口：必须大于 HEARTBEAT_DEVICE_TOUCH_SECONDS，
 # 否则两次写库之间设备会被误判成离线（客户端心跳 15 秒一次，但时间戳不是每次都写）。
@@ -104,6 +116,11 @@ BEHIND_PROXY = env_bool("BEHIND_PROXY", False)
 INTERNAL_PROXY = env_bool("INTERNAL_PROXY", False)
 _trusted_proxy_raw = os.environ.get("TRUSTED_PROXY_COUNT", "").strip()
 TRUSTED_PROXY_COUNT = max(0, int(_trusted_proxy_raw)) if _trusted_proxy_raw.isdigit() else None
+# 只有 REMOTE_ADDR 属于这些 CIDR 时才采信 X-Forwarded-For；默认覆盖回环与私网代理地址。
+TRUSTED_PROXY_CIDRS = env_list(
+    "TRUSTED_PROXY_CIDRS",
+    ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1/128", "fc00::/7"),
+)
 if BEHIND_PROXY:
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 SECURE_SSL_REDIRECT = env_bool("SECURE_SSL_REDIRECT", HTTPS)
@@ -160,6 +177,7 @@ MIDDLEWARE = [
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
+    "api.security_headers.SecurityHeadersMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
 ]
 

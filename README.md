@@ -76,6 +76,7 @@ GitHub Actions 构建 Linux amd64 和 arm64 镜像。预构建镜像已包含控
 
 ```bash
 mkdir -p data/db data/records data/logs webroot
+sudo chown -R 10001:10001 data webroot  # Linux 需要；Docker Desktop 可跳过
 docker compose up -d
 docker compose exec rustdesk-api python manage.py ensure_admin
 curl -fsS http://127.0.0.1:21114/api/health
@@ -85,11 +86,12 @@ curl -fsS http://127.0.0.1:21114/api/health
 
 快速开始模板把 21114 发布到所有网卡（`0.0.0.0`），便于内网试用；请用防火墙限制来源，或按部署指南前置 HTTPS 反向代理后再开放公网。生产模板 `deploy/docker-compose.prod.yaml` 默认只绑定 `127.0.0.1`。配置反向代理时设置 `ALLOWED_HOSTS`、`CSRF_TRUSTED_ORIGINS`、`HTTPS=1` 和 `BEHIND_PROXY=1`，并把客户端的 API 服务器指向该 HTTPS 地址。
 
-从源码构建时，在仓库根目录准备 `.env`，然后运行 `docker compose -f deploy/docker-compose.prod.yaml up -d --build`。构建镜像会从 `frontend/` 生成控制台资源。详细配置见 [生产部署指南](docs/deployment.md)。
+从源码构建时，在仓库根目录准备 `.env`，创建并授权数据目录（Linux 下 `mkdir -p data/db data/records data/logs webroot && sudo chown -R 10001:10001 data webroot`），然后运行 `docker compose --env-file .env -f deploy/docker-compose.prod.yaml up -d --build`。构建镜像会从 `frontend/` 生成控制台资源。详细配置见 [生产部署指南](docs/deployment.md)。
 
 ## 从旧版升级
 
 - 生产启动需要部署方配置的随机 `SECRET_KEY`。使用过旧版默认管理员密码的实例，应轮换该密码。
+- **客户端轮询式第三方登录默认关闭**：该流程无法让服务端确认轮询方就是完成登录的浏览器，存在登录链接被转发后令牌被他人取走的风险。控制台网页第三方登录不受影响；如确实需要客户端 OIDC 登录，请评估风险后显式设置 `OIDC_CLIENT_FLOW=1`。
 - 旧版 32 位客户端令牌不再兼容：升级后所有客户端需要重新登录一次，登录后签发新的随机令牌（43 位，30 天滑动续期）。
 - 管理员初次初始化使用 `ensure_admin`。需要从网页初始化时，先配置独立的 `WEB_SETUP_TOKEN`，完成后清除。
 - 历史录像上传已停用。切换授权在实现设备签名验证前返回拒绝。已有录像文件可继续作为历史数据归档。

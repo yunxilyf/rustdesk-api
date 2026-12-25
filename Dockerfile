@@ -1,4 +1,4 @@
-FROM node:22-bookworm-slim AS console
+FROM node:22.23.2-bookworm-slim AS console
 
 WORKDIR /build/frontend
 COPY frontend/package.json frontend/package-lock.json ./
@@ -35,6 +35,13 @@ RUN sed -i 's/\r$//' /app/deploy/entrypoint.sh /app/deploy/install-web.sh \
 RUN mkdir -p db records logs \
     && SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(50))')" \
        python manage.py collectstatic --noinput
+RUN groupadd --gid 10001 app \
+    && useradd --uid 10001 --gid app --create-home --shell /usr/sbin/nologin app \
+    && mkdir -p /app/webroot /app/db /app/records /app/logs \
+    && chown -R app:app /app/webroot /app/db /app/records /app/logs
+
+# 应用、nginx 与 gunicorn 全部以非 root 运行；容器只监听 21114 等非特权端口。
+USER app
 
 EXPOSE 21114
 

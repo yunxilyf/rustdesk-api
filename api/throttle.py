@@ -11,12 +11,23 @@
 """
 
 import hashlib
+import ipaddress
 
 from django.conf import settings
 from django.core.cache import cache
 
 KEY = "login:fail:%s"
 RATE_KEY = "rate:%s"
+
+# 只有直连对端属于这些网段时才采信 X-Forwarded-For；显式配置 TRUSTED_PROXY_CIDRS 可覆盖默认值。
+DEFAULT_TRUSTED_PROXY_CIDRS = (
+    "127.0.0.0/8",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "::1/128",
+    "fc00::/7",
+)
 
 
 def _trusted_proxy_count():
@@ -26,6 +37,29 @@ def _trusted_proxy_count():
     return (1 if getattr(settings, "BEHIND_PROXY", False) else 0) + (
         1 if getattr(settings, "INTERNAL_PROXY", False) else 0
     )
+
+
+def _trusted_remote(remote):
+    """直连对端是否属于可信代理网段。"""
+    try:
+        address = ipaddress.ip_address(remote)
+    except ValueError:
+        return False
+    networks = getattr(settings, "TRUSTED_PROXY_CIDRS", None) or DEFAULT_TRUSTED_PROXY_CIDRS
+    for raw in networks:
+        try:
+            if address in ipaddress.ip_network(str(raw).strip(), strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _valid_ip(value):
+    try:
+        return str(ipaddress.ip_address(value.strip()))
+    except ValueError:
+        return None
 
 
 def _client_ip(request):
@@ -38,17 +72,15 @@ def _client_ip(request):
     - 外层代理（BEHIND_PROXY=1）：从右数第 hops 项即外层可信代理看到的客户端 IP。
     """
     remote = request.META.get("REMOTE_ADDR", "") or ""
-    explicit = getattr(settings, "TRUSTED_PROXY_COUNT", None)
     hops = _trusted_proxy_count()
-    if hops > 0:
-        trust_xff = (
-            explicit is not None or getattr(settings, "BEHIND_PROXY", False) or remote in ("127.0.0.1", "::1", "")
-        )
-        if trust_xff:
-            forwarded = request.META.get("HTTP_X_FORWARDED_FOR", "")
-            parts = [p.strip() for p in forwarded.split(",") if p.strip()]
-            if parts:
-                return parts[-hops] if len(parts) >= hops else parts[0]
+    if hops > 0 and _trusted_remote(remote):
+        forwarded = request.META.get("HTTP_X_FORWARDED_FOR", "")
+        parts = [p.strip() for p in forwarded.split(",") if p.strip()]
+        # 链长不足说明请求没有经过预期数量的代理，不能从左侧取一个可伪造的地址。
+        if len(parts) >= hops:
+            candidate = _valid_ip(parts[-hops])
+            if candidate:
+                return candidate
     return remote
 
 
@@ -76,6 +108,28 @@ def fail(scope, request, username):
 
 def reset(scope, request, username):
     cache.delete(_key(scope, request, username))
+
+
+def _ip_key(scope, request):
+    ip = _client_ip(request)
+    identity = "%s-ip|%s" % (scope, ip)
+    return KEY % hashlib.sha1(identity.encode("utf-8")).hexdigest()
+
+
+def ip_blocked(scope, request):
+    """同一来源 IP 跨用户名尝试的登录失败计数。"""
+    return (cache.get(_ip_key(scope, request)) or 0) >= getattr(settings, "LOGIN_IP_MAX_ATTEMPTS", 30)
+
+
+def ip_fail(scope, request):
+    key = _ip_key(scope, request)
+    if cache.add(key, 1, settings.LOGIN_LOCK_SECONDS):
+        return 1
+    try:
+        return cache.incr(key)
+    except ValueError:
+        cache.add(key, 1, settings.LOGIN_LOCK_SECONDS)
+        return 1
 
 
 def _rate_key(scope, request, extra=""):

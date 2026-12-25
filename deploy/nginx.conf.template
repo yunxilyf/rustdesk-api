@@ -11,6 +11,14 @@ map $http_host $rd_host {
     ""      $host;
     default $http_host;
 }
+# WebSocket 只允许同源浏览器的 Upgrade，避免任意站点借用户 Cookie 匿名蹭中继。
+map $http_origin $rd_ws_origin_host {
+    ~^https?://(?<rd_origin_host>[^/]+)$ $rd_origin_host;
+    default "";
+}
+# 基础洪泛限流；Django 内仍有账号/IP 级登录与匿名接口限流。
+limit_req_zone $binary_remote_addr zone=rd_general:10m rate=20r/s;
+limit_conn_zone $binary_remote_addr zone=rd_conn:10m;
 server {
     listen __APP_PORT__;
     server_name _;
@@ -36,6 +44,8 @@ server {
 
     # 客户端 API、控制台、兼容登录入口全部转给本机 gunicorn
     location /api/ {
+        limit_req zone=rd_general burst=100 nodelay;
+        limit_conn rd_conn 64;
         proxy_pass http://127.0.0.1:__API_PORT__;
         proxy_set_header Host $rd_host;
         proxy_set_header X-Real-IP $remote_addr;
@@ -45,6 +55,8 @@ server {
     }
 
     location /console/ {
+        limit_req zone=rd_general burst=100 nodelay;
+        limit_conn rd_conn 64;
         proxy_pass http://127.0.0.1:__API_PORT__;
         proxy_set_header Host $rd_host;
         proxy_set_header X-Real-IP $remote_addr;
@@ -79,6 +91,16 @@ server {
         add_header X-Frame-Options "DENY" always;
     }
 
+    location /static/console/ {
+        alias /app/static/console/;
+        access_log off;
+        add_header Cache-Control "no-cache" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "same-origin" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'; form-action 'self'" always;
+    }
+
     # 动态配置必须优先于 /web/ 静态文件；后端校验控制台 Session 并签发共享令牌
     location = /web/rd-config.js {
         proxy_pass http://127.0.0.1:__API_PORT__/api/webclient/config.js;
@@ -103,6 +125,7 @@ server {
         add_header X-Content-Type-Options "nosniff" always;
         add_header Referrer-Policy "same-origin" always;
         add_header X-Frame-Options "SAMEORIGIN" always;
+        add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' wss: ws: https://fonts.gstatic.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'; form-action 'self'" always;
     }
 
     location @web_login_redirect {
@@ -112,6 +135,11 @@ server {
     # hbbs / hbbr 的 WebSocket 入口（同样要求已登录控制台会话，防止匿名蹭中继）
     location /ws/id {
         auth_request /_web_auth;
+        if ($rd_ws_origin_host != $http_host) {
+            return 403;
+        }
+        limit_req zone=rd_general burst=30 nodelay;
+        limit_conn rd_conn 16;
         proxy_pass http://__HBBS_WS__;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
@@ -125,6 +153,11 @@ server {
 
     location /ws/relay {
         auth_request /_web_auth;
+        if ($rd_ws_origin_host != $http_host) {
+            return 403;
+        }
+        limit_req zone=rd_general burst=30 nodelay;
+        limit_conn rd_conn 16;
         proxy_pass http://__HBBR_WS__;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;

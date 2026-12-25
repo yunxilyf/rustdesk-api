@@ -6,7 +6,11 @@ import { initTheme } from './theme'
 import { initI18n } from './i18n'
 import App from './App.vue'
 import router from './router'
+import TIcon from './components/TIcon.vue'
 
 initTheme()
 initI18n()
-createApp(App).use(TDesign).use(router).mount('#app')
+const app = createApp(App)
+app.use(TDesign)
+app.component('TIcon', TIcon)
+app.use(router).mount('#app')

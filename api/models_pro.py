@@ -6,8 +6,15 @@
 把它挂到 app 上。
 """
 
+import uuid
+
 from django.db import models
 from django.utils.translation import gettext_lazy as _
+
+
+def new_group_guid():
+    """生成新的分组 GUID；通过可调用对象交给字段默认值，避免所有新行共用同一个值。"""
+    return uuid.uuid4().hex
 
 
 class AddressBook(models.Model):
@@ -93,7 +100,7 @@ class AddressBookPeer(models.Model):
 class DeviceGroup(models.Model):
     """设备分组（用户可访问的分组）。"""
 
-    guid = models.CharField(_("分组 GUID"), max_length=64, unique=True)
+    guid = models.CharField(_("分组 GUID"), max_length=64, unique=True, default=new_group_guid)
     owner = models.ForeignKey(
         "UserProfile",
         verbose_name=_("所有者"),
@@ -165,7 +172,8 @@ class SystemSetting(models.Model):
     """运行时可改的系统设置（键值对）。"""
 
     key = models.CharField(_("键"), max_length=64, unique=True)
-    value = models.CharField(_("值"), max_length=255, blank=True, default="")
+    # 敏感设置（例如 OIDC client_secret）以 Fernet 密文保存，预留密文膨胀空间。
+    value = models.CharField(_("值"), max_length=1024, blank=True, default="")
     updated_at = models.DateTimeField(_("更新时间"), auto_now=True)
 
     class Meta:
@@ -193,7 +201,7 @@ class OidcLogin(models.Model):
     code_verifier = models.CharField(_("PKCE 校验值"), max_length=128, blank=True, default="")
     created_at = models.DateTimeField(_("创建时间"), auto_now_add=True)
     completed_at = models.DateTimeField(_("完成时间"), null=True, blank=True)
-    access_token = models.CharField(_("访问令牌"), max_length=64, blank=True, default="")
+    access_token = models.CharField(_("访问令牌"), max_length=255, blank=True, default="")
     user = models.ForeignKey(
         "UserProfile",
         verbose_name=_("用户"),
@@ -224,7 +232,7 @@ class OauthProvider(models.Model):
     name = models.CharField(_("显示名称"), max_length=64, blank=True, default="")
     oauth_type = models.CharField(_("类型"), max_length=16, default="oidc")
     client_id = models.CharField(_("客户端 ID"), max_length=255, blank=True, default="")
-    client_secret = models.CharField(_("客户端密钥"), max_length=255, blank=True, default="")
+    client_secret = models.CharField(_("客户端密钥"), max_length=512, blank=True, default="")
     issuer = models.CharField(_("Issuer"), max_length=255, blank=True, default="")
     scopes = models.CharField(_("Scope"), max_length=255, blank=True, default="")
     auto_register = models.BooleanField(_("自动注册"), default=True)

@@ -4,10 +4,11 @@
 #   2. 保存本文件为 docker-compose.yml
 #   3. 创建 .env（见 README「Docker 部署」）
 #   4. 创建数据目录：mkdir -p data/db data/records data/logs webroot
+#      Linux 宿主机还需：sudo chown -R 10001:10001 data webroot（Docker Desktop 可跳过）
 #   5. docker compose up -d
 services:
   rustdesk-api:
-    image: ghcr.io/yunxilyf/rustdesk-api:latest
+    image: ghcr.io/yunxilyf/rustdesk-api:1.2.1
     container_name: rustdeskapi
     restart: unless-stopped
     ports:
@@ -16,10 +17,13 @@ services:
       - .env
     environment:
       - TZ=Asia/Shanghai
+      - DEBUG=0
       - PORT=21114
       - WEB_CONCURRENCY=2
       - WEB_THREADS=4
       - WEBCLIENT_AUTO_INSTALL=1
+      # 不允许空值启动：.env 必须提供独立随机密钥
+      - SECRET_KEY=${SECRET_KEY:?请在 .env 中设置随机 SECRET_KEY}
       # 网页远控 WebSocket 指向宿主机上的 hbbs/hbbr（Docker 网桥内用 host-gateway 解析）
       - HBBS_WS=${HBBS_WS:-host.docker.internal:21118}
       - HBBR_WS=${HBBR_WS:-host.docker.internal:21119}
