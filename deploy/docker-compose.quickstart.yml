@@ -8,7 +8,7 @@
 #   5. docker compose up -d
 services:
   rustdesk-api:
-    image: ghcr.io/yunxilyf/rustdesk-api:1.2.1
+    image: ghcr.io/yunxilyf/rustdesk-api:1.2.2
     container_name: rustdeskapi
     restart: unless-stopped
     ports:

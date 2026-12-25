@@ -223,7 +223,7 @@ server {
 ```bash
 # 公网只返回 {"status":"ok"}；本机或带 HEALTH_TOKEN 才返回版本/数据库/缓存详情
 curl -fsS https://rd.example.com/api/health
-# {"status":"ok","version":"v1.2.1","database":"ok","cache":"ok",
+# {"status":"ok","version":"v1.2.2","database":"ok","cache":"ok",
 #  "cache_backend":"redis","debug":false}
 ```
 
