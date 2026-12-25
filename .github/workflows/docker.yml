@@ -71,7 +71,11 @@ jobs:
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:21299/web/)" = "302"
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:21299/web/rd-config.js)" = "401"
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:21299/api/webclient/auth)" = "401"
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:21299/ws/id)" = "401"
+          # 无 Origin 的裸请求在 rewrite 阶段就被同源校验拒绝，先返回 403；
+          # 带上同源 Origin 后才进入 auth_request，未登录应为 401。
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:21299/ws/id)" = "403"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Origin: http://127.0.0.1:21299' http://127.0.0.1:21299/ws/id)" = "401"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Origin: https://evil.example' http://127.0.0.1:21299/ws/id)" = "403"
           BAD_PERMS="$(docker exec rd-ci-smoke find /app/webroot/web -perm /002)"
           if [ -n "$BAD_PERMS" ]; then
             echo "::error::Found world-writable files in /app/webroot/web: $BAD_PERMS"
