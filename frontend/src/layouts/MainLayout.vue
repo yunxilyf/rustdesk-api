@@ -387,7 +387,7 @@ async function onUserAction({ value }) {
   border-radius: 9px;
   object-fit: cover;
   flex: none;
-  box-shadow: 0 4px 12px rgba(24, 104, 242, 0.24);
+  box-shadow: var(--app-brand-shadow);
 }
 
 .brand-text {

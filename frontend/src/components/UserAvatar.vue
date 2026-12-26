@@ -6,12 +6,12 @@
 import { computed } from 'vue'
 
 const PALETTE = [
-  ['#1868f2', '#3b82f6'],
-  ['#0f766e', '#14b8a6'],
-  ['#4f46e5', '#6366f1'],
-  ['#0369a1', '#0ea5e9'],
-  ['#7c3aed', '#8b5cf6'],
-  ['#b45309', '#d97706'],
+  'var(--app-avatar-1)',
+  'var(--app-avatar-2)',
+  'var(--app-avatar-3)',
+  'var(--app-avatar-4)',
+  'var(--app-avatar-5)',
+  'var(--app-avatar-6)',
 ]
 
 const props = defineProps({
@@ -33,13 +33,12 @@ const avatarStyle = computed(() => {
   for (let i = 0; i < raw.length; i += 1) {
     hash = (hash * 31 + raw.charCodeAt(i)) >>> 0
   }
-  const [c1, c2] = PALETTE[hash % PALETTE.length]
   const fontSize = Math.max(11, Math.round(props.size * 0.44))
   return {
     width: `${props.size}px`,
     height: `${props.size}px`,
     fontSize: `${fontSize}px`,
-    background: `linear-gradient(135deg, ${c1}, ${c2})`,
+    background: PALETTE[hash % PALETTE.length],
   }
 })
 </script>
