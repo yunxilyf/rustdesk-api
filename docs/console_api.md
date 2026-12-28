@@ -81,7 +81,7 @@ provider 配置和 `OidcLogin` 状态表，区别只有两点：
 `Device` = `{rid, hostname, username, os, cpu, memory, version, update_time, online:bool, owner, owner_id}`
 在线判定：`update_time` 在 `DEVICE_ONLINE_SECONDS`（默认 300 秒）内。
 
-普通用户可查询管理员分配给自己的设备及关联日志。地址簿联系人只提供联系记录。
+设备归属来源：管理员通过上面的 PUT 分配/改派，或客户端首次登录时自动绑定（仅当 rid 已上报 `sysinfo`、UUID 匹配且尚无归属；已有归属不覆盖）。普通用户可查询管理员分配给自己的设备及关联日志，不能修改归属。地址簿联系人只提供联系记录。
 
 ## 地址簿
 

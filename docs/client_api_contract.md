@@ -40,6 +40,8 @@ hbbs / hbbr 是二进制协议和 WebSocket 服务，**不提供 HTTP API**，�
 | POST | `/api/oidc/auth` | `{op,id,uuid,deviceInfo,apiDomain}` | `{code,url}`；`op` 为按钮名称或提供方标识，`code` 为待轮询的 state，`url` 为提供方授权地址（OIDC/Google 含 PKCE）。未配置/未知 op/配置不全/客户端流程关闭时返回 200 + `{error}` |
 | GET | `/api/oidc/auth-query?code&id&uuid` | 无认证 | 未完成或客户端流程关闭时 `{"error":"No authed oidc is found"}`（客户端靠该子串继续轮询）；成功后返回 AuthBody `{access_token,type,user{...info:{}}}`，且只可领取一次 |
 
+设备归属：`POST /api/login` 成功后，若 `id` 对应的设备已上报 `sysinfo`、请求中的 `uuid` 与设备 UUID 一致且该 rid 尚无归属，服务端会自动把设备绑定到登录账号并加入其个人地址簿；已有归属不覆盖，UUID 不匹配或未上报的设备不会自动绑定。
+
 匿名入口保护：`/api/sysinfo`（`SYSTEMINFO_RATE_LIMIT`，默认 300/分钟）、`/api/heartbeat`（`HEARTBEAT_RATE_LIMIT`，默认 600/分钟）、`/api/audit*`（`AUDIT_RATE_LIMIT`，默认 300/分钟）和 `/api/oidc/auth*`（`OIDC_MAX_PER_HOUR`，默认 60/小时）按来源 IP 限流。超限统一返回 HTTP 429：`/api/sysinfo` 为纯文本 `TOO_MANY_REQUESTS`，其余为 `{"error":"..."}`；429 不适用上面的 200 错误约定。上限设为 `0` 可关闭对应限流。
 
 **Token 生命周期**：`access_token` 默认 30 天（`TOKEN_TTL_SECONDS`），服务端记在 `expires_at`；过期后访问受保护接口一律 401。旧库中 `expires_at IS NULL` 的 token 会在首次使用时补写有效期（平滑升级），不会永久有效；在线客户端的心跳在剩余不足 24 小时（`HEARTBEAT_TOKEN_REFRESH_SECONDS`）时自动续满，因此正常使用的客户端不会掉登录，只有连续离线超过 30 天才需要重新登录。

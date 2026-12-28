@@ -86,6 +86,8 @@ def login(request):
     user.rtype = login_type
     user.deviceInfo = json.dumps(device_info)
     user.save(update_fields=["rid", "uuid", "autoLogin", "rtype", "deviceInfo"])
+    # 客户端登录不会单独发送“认领设备”请求；已上报且 UUID 匹配的未归属设备在此自动绑定。
+    views_pro.bind_device(user, rid, uuid=uuid)
 
     token = client_auth.issue_token(user, rid, uuid)
 

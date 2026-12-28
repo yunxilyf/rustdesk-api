@@ -636,40 +636,11 @@ def devices(request):
 
 def _bind_device(user, rid):
     """把设备 rid 挂到 user 名下：RustDeskPeer + 个人地址簿联系人。"""
-    RustDeskPeer.objects.filter(rid=rid).delete()
-    if user is None:
-        return
-    device = RustDesDevice.objects.filter(rid=rid).first()
-    peer = RustDeskPeer(
-        uid=str(user.id),
-        rid=rid,
-        username=(device.username if device else "") or user.username,
-        hostname=(device.hostname if device else "") or "",
-        alias="",
-        platform="",
-        tags="",
-        rhash="",
-    )
-    peer.save()
-    ab = _ensure_personal_ab(user)
-    AddressBookPeer.objects.get_or_create(
-        ab=ab,
-        rid=rid,
-        defaults={"username": peer.username, "hostname": peer.hostname},
-    )
+    return views_pro.bind_device(user, rid, force=True)
 
 
 def _ensure_personal_ab(user):
-    ab = AddressBook.objects.filter(owner=user, is_personal=True).order_by("id").first()
-    if ab is None:
-        ab = AddressBook.objects.create(
-            guid=uuidlib.uuid4().hex,
-            owner=user,
-            name="%s 的地址簿" % user.username,
-            is_personal=True,
-            rule=0,
-        )
-    return ab
+    return views_pro.ensure_personal_ab(user)
 
 
 @admin_required_json

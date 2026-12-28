@@ -570,6 +570,59 @@ def device_is_assigned(rid):
     return RustDeskPeer.objects.filter(rid=rid).exists()
 
 
+def ensure_personal_ab(user):
+    """返回用户的个人地址簿，不存在时创建。"""
+    ab = AddressBook.objects.filter(owner=user, is_personal=True).order_by("id").first()
+    if ab is None:
+        ab = AddressBook.objects.create(
+            guid=uuid.uuid4().hex,
+            owner=user,
+            name="%s 的地址簿" % user.username,
+            is_personal=True,
+            rule=0,
+        )
+    return ab
+
+
+@transaction.atomic
+def bind_device(user, rid, *, force=False, uuid=""):
+    """把设备 rid 挂到 user 名下：RustDeskPeer + 个人地址簿联系人。
+
+    force=True 用于管理员改派，会覆盖已有归属；否则只认领尚未归属、
+    已上报 sysinfo 且 UUID 匹配的设备，避免仅凭 rid 抢占设备。
+    """
+    if not rid:
+        return False
+    if force:
+        RustDeskPeer.objects.filter(rid=rid).delete()
+    elif RustDeskPeer.objects.filter(rid=rid).exists():
+        return False
+    device = RustDesDevice.objects.select_for_update().filter(rid=rid).order_by("-update_time", "-id").first()
+    if not force:
+        if device is None or not uuid or device.uuid != uuid:
+            return False
+    if user is None:
+        return False
+    peer = RustDeskPeer(
+        uid=str(user.pk),
+        rid=rid,
+        username=((device.username if device else "") or user.username)[:20],
+        hostname=((device.hostname if device else "") or "")[:30],
+        alias="",
+        platform="",
+        tags="",
+        rhash="",
+    )
+    peer.save()
+    ab = ensure_personal_ab(user)
+    AddressBookPeer.objects.get_or_create(
+        ab=ab,
+        rid=rid,
+        defaults={"username": peer.username, "hostname": peer.hostname},
+    )
+    return True
+
+
 def can_manage_device(user, rid, token):
     if user.is_admin or owned_device_ids(user).filter(rid=rid).exists():
         return True
