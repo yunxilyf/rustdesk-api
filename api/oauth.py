@@ -312,9 +312,11 @@ def resolve_user(provider, claims):
     )
     if link is None and getattr(provider, "pk", None) is None:
         # 旧版单 IdP 数据可能还没写 identity；仅环境变量回退提供方允许原地补齐。
-        link = UserOauth.objects.select_related("user").filter(
-            op=provider.op, openid=openid, oauth_type="", issuer=""
-        ).first()
+        link = (
+            UserOauth.objects.select_related("user")
+            .filter(op=provider.op, openid=openid, oauth_type="", issuer="")
+            .first()
+        )
         if link is not None:
             link.oauth_type = oauth_type
             link.issuer = issuer

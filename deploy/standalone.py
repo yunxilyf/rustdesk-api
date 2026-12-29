@@ -196,7 +196,9 @@ def _prepare_environment(home: Path) -> Path:
             # 否则升级后数据库中已有的 v2 密文会无法解密。
             previous = os.environ.get("SECRET_KEY", "")
             if previous and previous != encryption_key:
-                old_keys = [item.strip() for item in os.environ.get("SECRET_ENCRYPTION_OLD_KEYS", "").split(",") if item.strip()]
+                old_keys = [
+                    item.strip() for item in os.environ.get("SECRET_ENCRYPTION_OLD_KEYS", "").split(",") if item.strip()
+                ]
                 if previous not in old_keys:
                     old_keys.append(previous)
                 os.environ["SECRET_ENCRYPTION_OLD_KEYS"] = ",".join(old_keys)

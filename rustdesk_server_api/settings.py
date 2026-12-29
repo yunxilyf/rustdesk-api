@@ -37,7 +37,7 @@ elif not DEBUG and not is_valid_secret_key(SECRET_KEY):
 if SECRET_ENCRYPTION_KEY and not is_valid_secret_key(SECRET_ENCRYPTION_KEY):
     raise ImproperlyConfigured(
         "SECRET_ENCRYPTION_KEY 必须是至少 50 位、字符种类不少于 10 种的独立随机密钥，"
-        "且不能使用旧版默认值。生成方法：python -c \"import secrets; print(secrets.token_urlsafe(50))\""
+        '且不能使用旧版默认值。生成方法：python -c "import secrets; print(secrets.token_urlsafe(50))"'
     )
 for _old_encryption_key in SECRET_ENCRYPTION_OLD_KEYS:
     if not is_valid_secret_key(_old_encryption_key):

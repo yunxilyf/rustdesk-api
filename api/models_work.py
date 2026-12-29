@@ -18,9 +18,7 @@ class RustDeskToken(models.Model):
     uuid = models.CharField(verbose_name=_("uuid"), max_length=60)
     # 旧字段保留用于迁移兼容；新版本不再写入明文令牌。
     access_token = models.CharField(verbose_name=_("access_token"), max_length=60, blank=True, db_index=True)
-    token_hash = models.CharField(
-        verbose_name=_("令牌哈希"), max_length=64, blank=True, default="", db_index=True
-    )
+    token_hash = models.CharField(verbose_name=_("令牌哈希"), max_length=64, blank=True, default="", db_index=True)
     create_time = models.DateTimeField(verbose_name=_("登录时间"), auto_now_add=True)
     expires_at = models.DateTimeField(verbose_name=_("过期时间"), null=True, blank=True, db_index=True)
 

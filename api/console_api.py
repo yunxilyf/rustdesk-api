@@ -1118,24 +1118,18 @@ def conn_logs(request):
         for device in RustDesDevice.objects.filter(id=_latest_device_subquery(), rid__in=rids).only("rid", "hostname")
     }
     ab_rows = list(_visible_abs(user).only("id", "owner_id", "is_personal"))
-    ab_rows.sort(
-        key=lambda ab: (
-            0 if ab.owner_id == user.id and ab.is_personal else 1 if ab.owner_id == user.id else 2
-        )
-    )
+    ab_rows.sort(key=lambda ab: 0 if ab.owner_id == user.id and ab.is_personal else 1 if ab.owner_id == user.id else 2)
     ab_rank = {ab.id: index for index, ab in enumerate(ab_rows)}
     ab_peers = {}
     if ab_rank:
-        for peer in (
-            AddressBookPeer.objects.filter(ab_id__in=ab_rank, rid__in=rids)
-            .only("rid", "alias", "note", "hostname", "ab_id")
+        for peer in AddressBookPeer.objects.filter(ab_id__in=ab_rank, rid__in=rids).only(
+            "rid", "alias", "note", "hostname", "ab_id"
         ):
             ab_peers.setdefault(peer.rid, []).append(peer)
         for peers in ab_peers.values():
             peers.sort(key=lambda peer: ab_rank.get(peer.ab_id, len(ab_rank)))
     legacy_peers = {
-        peer.rid: peer
-        for peer in RustDeskPeer.objects.filter(rid__in=rids).only("rid", "alias", "hostname")
+        peer.rid: peer for peer in RustDeskPeer.objects.filter(rid__in=rids).only("rid", "alias", "hostname")
     }
 
     def allowed(rid):
