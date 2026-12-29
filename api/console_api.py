@@ -31,12 +31,14 @@ from django.views.decorators.csrf import ensure_csrf_cookie
 from api import secret_store, throttle, views_pro
 from api.models_pro import (
     AddressBook,
+    AddressBookMember,
     AddressBookPeer,
     AddressBookTag,
     DeviceGroup,
     DeviceGroupPeer,
     OauthProvider,
     SystemSetting,
+    UserOauth,
 )
 from api.models_user import UserProfile
 from api.models_work import ConnLog, FileLog, RustDesDevice, RustDeskPeer, RustDeskToken
@@ -73,8 +75,11 @@ def _json_body(request):
         return {}
 
 
-def _fail(msg, status=400):
-    return JsonResponse({"ok": False, "msg": msg}, status=status)
+def _fail(msg, status=400, field=None):
+    payload = {"ok": False, "msg": msg}
+    if field:
+        payload["field"] = field
+    return JsonResponse(payload, status=status)
 
 
 def _ok(**kw):
@@ -325,24 +330,30 @@ def register(request):
         return _fail("当前未开放注册，请联系管理员")
     if UserProfile.objects.count() == 0:
         return _fail("系统尚未初始化，请先创建管理员")
-    if throttle.too_many("register", request, settings.REGISTER_MAX_PER_HOUR, 3600):
-        return _fail("注册过于频繁，请稍后再试", 429)
-    throttle.hit("register", request, 3600)
     data = _json_body(request)
-    username = (data.get("username") or "").strip()
-    password = data.get("password") or ""
-    if len(username) < 3 or len(username) > 50:
-        return _fail("用户名长度需在 3~50 位之间")
+    raw_username = data.get("username")
+    raw_password = data.get("password")
+    if not isinstance(raw_username, str) or not isinstance(raw_password, str):
+        return _fail("用户名或密码格式错误")
+    username = raw_username.strip()
+    password = raw_password
+    if not 3 <= len(username) <= 50:
+        return _fail("用户名长度需在 3~50 位之间", field="username")
     if len(password) < 8:
-        return _fail("密码至少 8 位")
-    problem = password_problem(password)
+        return _fail("密码至少 8 位", field="password")
+    problem = password_problem(password, UserProfile(username=username))
     if problem:
-        return _fail(problem)
+        return _fail(problem, field="password")
+    # 格式或强度不合格的提交不应消耗共享 IP 的注册额度。
+    if throttle.too_many("register", request, settings.REGISTER_MAX_PER_HOUR, 3600):
+        return _fail("该网络注册次数已达上限，请稍后再试或联系管理员", 429)
+    throttle.hit("register", request, 3600)
     if UserProfile.objects.filter(username=username).exists():
-        return _fail("用户名已存在")
+        return _fail("用户名已存在", field="username")
     user = UserProfile.objects.create_user(username=username, password=password)
     user.display_name = username
     user.save(update_fields=["display_name"])
+    auth_login(request, user)
     return JsonResponse({"ok": True, "user": user_json(user)})
 
 
@@ -590,6 +601,9 @@ def user_detail(request, uid):
             return _fail("不能删除自己")
         with transaction.atomic():
             RustDeskToken.objects.filter(uid=user.pk).delete()
+            owned_rids = list(RustDeskPeer.objects.filter(uid=str(user.pk)).values_list("rid", flat=True))
+            if owned_rids:
+                RustDeskToken.objects.filter(rid__in=owned_rids).delete()
             # RustDeskPeer.uid 是字符串、没有外键，不清理会让设备永久处于“已归属”状态。
             RustDeskPeer.objects.filter(uid=str(user.pk)).delete()
             user.delete()
@@ -652,6 +666,7 @@ def device_owner(request, rid):
     uid = data.get("user_id")
     if request.method == "DELETE" or uid in (None, "", 0):
         RustDeskPeer.objects.filter(rid=rid).delete()
+        RustDeskToken.objects.filter(rid=rid).delete()
         return _ok()
     target = UserProfile.objects.filter(id=uid).first()
     if target is None:
@@ -664,7 +679,7 @@ def device_owner(request, rid):
 def _visible_abs(user):
     qs = AddressBook.objects.all()
     if not user.is_admin:
-        qs = qs.filter(Q(owner=user) | Q(rule__gt=0))
+        qs = qs.filter(Q(owner=user) | Q(members__user=user, rule__gt=0)).distinct()
     return qs.order_by("is_personal", "-updated_at")
 
 
@@ -678,11 +693,20 @@ def _visible_rids(user):
     return rids
 
 
-def _ab_for_write(user, guid):
+def _ab_for_read(user, guid):
     ab = AddressBook.objects.filter(guid=guid).first()
     if ab is None:
         return None, _fail("地址簿不存在", 404)
-    if not user.is_admin and ab.owner_id != user.id:
+    if views_pro._effective_permission(user, ab) < 1:
+        return None, _fail("无权限", 403)
+    return ab, None
+
+
+def _ab_for_write(user, guid, level=2):
+    ab = AddressBook.objects.filter(guid=guid).first()
+    if ab is None:
+        return None, _fail("地址簿不存在", 404)
+    if views_pro._effective_permission(user, ab) < level:
         return None, _fail("无权限", 403)
     return ab, None
 
@@ -699,7 +723,11 @@ def addressbooks(request):
     user = request.console_user
     if request.method == "GET":
         _ensure_personal_ab(user)
-        return _paginate(request, _visible_abs(user), lambda ab: ab_json(ab))
+        return _paginate(
+            request,
+            _visible_abs(user),
+            lambda ab: {**ab_json(ab), "permission": views_pro._effective_permission(user, ab)},
+        )
 
     if request.method == "POST":
         data = _json_body(request)
@@ -728,7 +756,10 @@ def addressbooks(request):
 @login_required_json
 def addressbook_detail(request, guid):
     user = request.console_user
-    ab, err = _ab_for_write(user, guid)
+    if request.method == "GET":
+        ab, err = _ab_for_read(user, guid)
+    else:
+        ab, err = _ab_for_write(user, guid, level=3)
     if err:
         return err
     if request.method == "GET":
@@ -765,7 +796,7 @@ def ab_peers(request, guid):
     ab = AddressBook.objects.filter(guid=guid).first()
     if ab is None:
         return _fail("地址簿不存在", 404)
-    if not user.is_admin and ab.owner_id != user.id and ab.rule <= 0:
+    if views_pro._effective_permission(user, ab) < 1:
         return _fail("无权限", 403)
 
     if request.method == "GET":
@@ -781,7 +812,7 @@ def ab_peers(request, guid):
         dev_info = views_pro._device_info_map(request.console_user)
         return _paginate(request, qs, lambda p: ab_peer_json(p, dev_info.get(p.rid)))
 
-    if not user.is_admin and ab.owner_id != user.id:
+    if views_pro._effective_permission(user, ab) < 2:
         return _fail("无权限", 403)
 
     data = _json_body(request)
@@ -799,7 +830,7 @@ def ab_peers(request, guid):
         }
         # 共享地址簿的连接密码（对应客户端「设置共享密码」）；个人簿不使用该字段。
         if "password" in data and not ab.is_personal:
-            defaults["password"] = (data.get("password") or "")[:128]
+            defaults["password"] = secret_store.encrypt_secret((data.get("password") or "")[:128])
         AddressBookPeer.objects.update_or_create(ab=ab, rid=rid, defaults=defaults)
         ab.save()  # 刷新 updated_at
         return _ok()
@@ -818,7 +849,7 @@ def ab_peer_detail(request, guid, rid):
     if request.method != "PUT":
         return _fail("请求方式错误", 405)
     user = request.console_user
-    ab, err = _ab_for_write(user, guid)
+    ab, err = _ab_for_write(user, guid, level=2)
     if err:
         return err
     peer = ab.peers.filter(rid=rid).first()
@@ -841,12 +872,12 @@ def ab_tags(request, guid):
     ab = AddressBook.objects.filter(guid=guid).first()
     if ab is None:
         return _fail("地址簿不存在", 404)
-    if not user.is_admin and ab.owner_id != user.id and ab.rule <= 0:
+    if views_pro._effective_permission(user, ab) < 1:
         return _fail("无权限", 403)
     if request.method == "GET":
         return _paginate(request, ab.tags.all().order_by("name"), tag_json)
 
-    if not user.is_admin and ab.owner_id != user.id:
+    if views_pro._effective_permission(user, ab) < 2:
         return _fail("无权限", 403)
 
     data = _json_body(request)
@@ -869,7 +900,7 @@ def ab_tag_detail(request, guid, name):
     if request.method != "PUT":
         return _fail("请求方式错误", 405)
     user = request.console_user
-    ab, err = _ab_for_write(user, guid)
+    ab, err = _ab_for_write(user, guid, level=2)
     if err:
         return err
     tag = ab.tags.filter(name=name).first()
@@ -883,6 +914,62 @@ def ab_tag_detail(request, guid, name):
         tag.color = normalize_color(data.get("color"), tag.name)
     tag.save()
     return _ok()
+
+
+@login_required_json
+def ab_members(request, guid):
+    """共享地址簿成员管理；只有 owner / 管理员可以查看与修改。"""
+    user = request.console_user
+    ab, err = _ab_for_write(user, guid, level=3)
+    if err:
+        return err
+    if ab.is_personal:
+        return _fail("个人地址簿不支持成员授权", 400)
+
+    if request.method == "GET":
+        rows = ab.members.select_related("user").order_by("id")
+        members = [
+            {
+                "user_id": row.user_id,
+                "username": row.user.username,
+                "display_name": row.user.display_name or row.user.username,
+                "permission": row.permission,
+            }
+            for row in rows
+        ]
+        member_ids = {row["user_id"] for row in members}
+        users = [
+            {"id": row.id, "username": row.username, "display_name": row.display_name or row.username}
+            for row in UserProfile.objects.filter(is_active=True).exclude(id=ab.owner_id).order_by("username")
+            if row.id not in member_ids
+        ]
+        return JsonResponse({"members": members, "users": users})
+
+    data = _json_body(request)
+    if request.method == "POST":
+        if ab.rule <= 0:
+            return _fail("请先把共享规则设为只读、读写或完全控制", 400)
+        try:
+            target_id = int(data.get("user_id") or 0)
+            permission = max(1, min(3, int(data.get("permission") or 1)))
+        except (TypeError, ValueError):
+            return _fail("参数错误", 400)
+        target = UserProfile.objects.filter(id=target_id, is_active=True).first()
+        if target is None:
+            return _fail("用户不存在", 404)
+        if target.id == ab.owner_id:
+            return _fail("所有者默认拥有完全控制权限", 400)
+        AddressBookMember.objects.update_or_create(ab=ab, user=target, defaults={"permission": permission})
+        return _ok()
+
+    if request.method == "DELETE":
+        ids = data.get("user_ids") or []
+        if not isinstance(ids, list):
+            return _fail("user_ids 必须是数组", 400)
+        ab.members.filter(user_id__in=ids).delete()
+        return _ok()
+
+    return _fail("请求方式错误", 405)
 
 
 # ---------------------------------------------------------------- 设备分组
@@ -1020,26 +1107,86 @@ def conn_logs(request):
         qs = qs.filter(conn_start__lte=end + " 23:59:59")
     qs = qs.order_by("-conn_start")
 
+    # 日志页每页最多 200 条，只为当前页涉及的 RID 查一次展示信息。
+    current, size = _page_params(request)
+    total = qs.count()
+    start = (current - 1) * size
+    logs = list(qs[start : start + size])
+    rids = {rid for log in logs for rid in (log.from_id, log.rid) if rid}
+    devices = {
+        device.rid: device
+        for device in RustDesDevice.objects.filter(id=_latest_device_subquery(), rid__in=rids).only("rid", "hostname")
+    }
+    ab_rows = list(_visible_abs(user).only("id", "owner_id", "is_personal"))
+    ab_rows.sort(
+        key=lambda ab: (
+            0 if ab.owner_id == user.id and ab.is_personal else 1 if ab.owner_id == user.id else 2
+        )
+    )
+    ab_rank = {ab.id: index for index, ab in enumerate(ab_rows)}
+    ab_peers = {}
+    if ab_rank:
+        for peer in (
+            AddressBookPeer.objects.filter(ab_id__in=ab_rank, rid__in=rids)
+            .only("rid", "alias", "note", "hostname", "ab_id")
+        ):
+            ab_peers.setdefault(peer.rid, []).append(peer)
+        for peers in ab_peers.values():
+            peers.sort(key=lambda peer: ab_rank.get(peer.ab_id, len(ab_rank)))
+    legacy_peers = {
+        peer.rid: peer
+        for peer in RustDeskPeer.objects.filter(rid__in=rids).only("rid", "alias", "hostname")
+    }
+
+    def allowed(rid):
+        return bool(rid) and (own_rids is None or rid in own_rids)
+
     def ser(log):
         def alias_for(rid):
-            if not rid or (own_rids is not None and rid not in own_rids):
+            if not allowed(rid):
                 return ""
-            return RustDeskPeer.objects.filter(rid=rid).values_list("alias", flat=True).first() or ""
+            for peer in ab_peers.get(rid, []):
+                if peer.alias:
+                    return peer.alias
+            return legacy_peers[rid].alias if rid in legacy_peers else ""
+
+        def hostname_for(rid):
+            if not allowed(rid):
+                return ""
+            device = devices.get(rid)
+            if device and device.hostname:
+                return device.hostname
+            for peer in ab_peers.get(rid, []):
+                if peer.hostname:
+                    return peer.hostname
+            return legacy_peers[rid].hostname if rid in legacy_peers else ""
+
+        def remark_for(rid):
+            if not allowed(rid):
+                return ""
+            for peer in ab_peers.get(rid, []):
+                if peer.note:
+                    return peer.note
+            return ""
 
         return {
             "id": log.id,
             "from_ip": log.from_ip or "",
             "from_id": log.from_id or "",
+            "from_hostname": hostname_for(log.from_id),
             "from_alias": alias_for(log.from_id),
+            "from_remark": remark_for(log.from_id),
             "rid": log.rid or "",
+            "hostname": hostname_for(log.rid),
             "alias": alias_for(log.rid),
+            "remark": remark_for(log.rid),
             "conn_start": _fmt(log.conn_start),
             "conn_end": _fmt(log.conn_end),
             "duration": _duration(log.conn_start, log.conn_end),
             "note": log.note or "",
         }
 
-    return _paginate(request, qs, ser)
+    return JsonResponse({"total": total, "list": [ser(log) for log in logs]})
 
 
 @login_required_json
@@ -1215,6 +1362,7 @@ def _save_oauth_providers(items):
     with transaction.atomic():
         for item in normalized:
             row = existing.pop(item["op"], None) or OauthProvider(op=item["op"])
+            old_identity = oauth.provider_identity(row) if row.pk else None
             row.oauth_type = item["oauth_type"]
             row.issuer = item["issuer"]
             row.client_id = item["client_id"]
@@ -1229,7 +1377,10 @@ def _save_oauth_providers(items):
             elif item["clear_secret"]:
                 row.client_secret = ""
             row.save()
+            if old_identity is not None and old_identity != oauth.provider_identity(row):
+                UserOauth.objects.filter(op=row.op).delete()
         for row in existing.values():
+            UserOauth.objects.filter(op=row.op).delete()
             row.delete()
     return None
 

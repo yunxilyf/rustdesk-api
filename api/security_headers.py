@@ -22,7 +22,7 @@ WEB_CSP = (
     "style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data: blob:; "
     "font-src 'self' data: https://fonts.gstatic.com; "
-    "connect-src 'self' wss: ws: https://fonts.gstatic.com; "
+    "connect-src 'self'; "
     "worker-src 'self' blob:; "
     "object-src 'none'; "
     "base-uri 'self'; "

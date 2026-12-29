@@ -17,7 +17,7 @@ from django.views.static import serve as static_serve
 from api import client_auth
 from api.models import RustDeskToken
 
-WEB_TOKEN_UUID = "web-session"
+WEB_TOKEN_UUID = client_auth.WEB_TOKEN_UUID
 
 
 def _active_console_user(request):
@@ -38,7 +38,11 @@ def ensure_web_token(request, user):
     if not request.session.session_key:
         request.session.save()
     rid = _web_token_rid(request.session.session_key)
-    return client_auth.issue_token(user, rid, WEB_TOKEN_UUID)
+    # 确定性派生让同一会话刷新/多标签拿到同一个令牌，而数据库只保存哈希。
+    value = client_auth.derive_web_token(request.session.session_key)
+    return client_auth.issue_token(
+        user, rid, WEB_TOKEN_UUID, expires_at=request.session.get_expiry_date(), token_value=value
+    )
 
 
 def revoke_web_token(request, user=None) -> None:

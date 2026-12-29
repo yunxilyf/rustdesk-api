@@ -138,6 +138,15 @@ def as_config(provider):
     }
 
 
+def provider_identity(provider):
+    """用于绑定索引的稳定身份：同一 op 换了 issuer/type 后旧绑定不能继续命中。"""
+    oauth_type = (getattr(provider, "oauth_type", "") or "").strip().lower()
+    issuer = (getattr(provider, "issuer", "") or "").strip().rstrip("/")
+    if not issuer and oauth_type == "google":
+        issuer = GOOGLE_ISSUER
+    return oauth_type[:16], issuer[:255]
+
+
 def is_ready(provider):
     """配置是否足以发起登录（缺项时不要给用户显示按钮）。"""
     if provider.oauth_type not in SUPPORTED_TYPES:
@@ -295,7 +304,21 @@ def resolve_user(provider, claims):
     openid = str(claims.get("sub") or "").strip()
     if not openid:
         raise oidc.OidcError("第三方账号未返回主体标识，无法建立登录")
-    link = UserOauth.objects.select_related("user").filter(op=provider.op, openid=openid).first()
+    oauth_type, issuer = provider_identity(provider)
+    link = (
+        UserOauth.objects.select_related("user")
+        .filter(op=provider.op, oauth_type=oauth_type, issuer=issuer, openid=openid)
+        .first()
+    )
+    if link is None and getattr(provider, "pk", None) is None:
+        # 旧版单 IdP 数据可能还没写 identity；仅环境变量回退提供方允许原地补齐。
+        link = UserOauth.objects.select_related("user").filter(
+            op=provider.op, openid=openid, oauth_type="", issuer=""
+        ).first()
+        if link is not None:
+            link.oauth_type = oauth_type
+            link.issuer = issuer
+            link.save(update_fields=["oauth_type", "issuer"])
     if link is not None:
         user = link.user
         if not user.is_active:
@@ -312,33 +335,18 @@ def resolve_user(provider, claims):
     if legacy is not None:
         if not legacy.is_active:
             raise oidc.OidcError("该账号已被禁用")
-        UserOauth.objects.get_or_create(user=legacy, op=provider.op, openid=openid)
+        UserOauth.objects.get_or_create(
+            op=provider.op,
+            oauth_type=oauth_type,
+            issuer=issuer,
+            openid=openid,
+            defaults={"user": legacy},
+        )
         _touch_profile(legacy, claims)
         return legacy
 
-    email = (claims.get("email") or "").strip()
-    email_verified = oidc._claim_flag(claims, "email_verified")
-    allow_link = bool(getattr(settings, "OIDC_ALLOW_EMAIL_LINK", False))
-    if email and allow_link:
-        # 只有「邮箱确实命中本地账号」时才要求身份提供方已验证邮箱；否则照常走
-        # 自动注册（GitHub 不保证 /user 返回的邮箱一定 verified，直接拒绝会让
-        # 这类用户既不能关联也不能注册）。
-        matches = list(UserProfile.objects.filter(email__iexact=email).order_by("id")[:2])
-        existing = matches[0] if matches else None
-        if existing is not None:
-            if len(matches) > 1:
-                raise oidc.OidcError("该邮箱对应多个本地账号，无法自动关联，请联系管理员处理。")
-            if not email_verified:
-                raise oidc.OidcError("身份提供方未确认该邮箱归属，无法关联本地账号。")
-            if not existing.is_active:
-                raise oidc.OidcError("该账号已被禁用")
-            if UserOauth.objects.filter(user=existing, op=provider.op).exists():
-                raise oidc.OidcError("该账号已绑定其他第三方身份，请联系管理员处理。")
-            _bind_subject(existing, provider, openid)
-            UserOauth.objects.get_or_create(user=existing, op=provider.op, openid=openid)
-            _touch_profile(existing, claims)
-            return existing
-
+    # 本地账号没有可验证的邮箱状态，按邮箱自动关联会让能控制第三方邮箱的人
+    # 接管同邮箱的本地管理员账号。未绑定时只能自动注册新账号或拒绝。
     if not provider.auto_register:
         raise oidc.OidcError("该第三方账号尚未注册，请联系管理员开通。")
     from api import settings_store
@@ -347,7 +355,13 @@ def resolve_user(provider, claims):
         # 管理员关闭自助注册后，第三方登录也不能绕过这个开关建号
         raise oidc.OidcError("管理员已关闭自助注册，无法通过第三方登录创建账号，请联系管理员开通。")
     user = _create_user(provider, claims, openid)
-    UserOauth.objects.get_or_create(user=user, op=provider.op, openid=openid)
+    UserOauth.objects.get_or_create(
+        op=provider.op,
+        oauth_type=oauth_type,
+        issuer=issuer,
+        openid=openid,
+        defaults={"user": user},
+    )
     return user
 
 
@@ -360,7 +374,7 @@ def complete_login(provider, row, code):
     user = resolve_user(provider, claims)
     token = client_auth.issue_token(user, row.rid, row.uuid)
     row.completed_at = timezone.now()
-    row.access_token = secret_store.encrypt_secret(token.access_token)
+    row.access_token = secret_store.encrypt_secret(token.plain_token)
     row.user = user
     row.save(update_fields=["completed_at", "access_token", "user"])
     return user, token

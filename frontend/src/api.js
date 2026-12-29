@@ -4,9 +4,10 @@ import { broadcastAuthLogout, clearWebClientSession } from './webclient'
 const BASE = '/api/console'
 
 export class ApiError extends Error {
-  constructor(message, status) {
+  constructor(message, status, field = '') {
     super(message)
     this.status = status
+    this.field = field
   }
 }
 
@@ -59,10 +60,14 @@ async function request(method, path, { query, body, silent401 } = {}) {
     data = {}
   }
   if (res.status === 403) {
-    throw new ApiError(data.msg || t('api.forbidden'), 403)
+    throw new ApiError(data.msg || t('api.forbidden'), 403, data.field || '')
   }
   if (!res.ok || data.ok === false) {
-    throw new ApiError(data.msg || t('api.requestFailed', { status: res.status }), res.status)
+    throw new ApiError(
+      data.msg || t('api.requestFailed', { status: res.status }),
+      res.status,
+      data.field || '',
+    )
   }
   return data
 }
@@ -113,6 +118,9 @@ export const api = {
   addAbTag: (guid, body) => request('POST', `/addressbooks/${guid}/tags`, { body }),
   updateAbTag: (guid, name, body) => request('PUT', `/addressbooks/${guid}/tags/${encodeURIComponent(name)}`, { body }),
   deleteAbTags: (guid, names) => request('DELETE', `/addressbooks/${guid}/tags`, { body: { names } }),
+  abMembers: (guid) => request('GET', `/addressbooks/${guid}/members`),
+  saveAbMember: (guid, body) => request('POST', `/addressbooks/${guid}/members`, { body }),
+  removeAbMembers: (guid, ids) => request('DELETE', `/addressbooks/${guid}/members`, { body: { user_ids: ids } }),
 
   // groups
   groups: (query) => request('GET', '/groups', { query }),

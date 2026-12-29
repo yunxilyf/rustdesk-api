@@ -17,6 +17,7 @@
 
 # Databases, logs and recordings
 /data/
+/secrets/
 /db/*
 !/db/.gitkeep
 /logs/

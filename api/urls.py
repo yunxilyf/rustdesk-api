@@ -77,6 +77,7 @@ urlpatterns = [
     url(r"^console/addressbooks/(?P<guid>[0-9a-zA-Z]+)/peers/(?P<rid>[^/]+)/?$", console_api.ab_peer_detail),
     url(r"^console/addressbooks/(?P<guid>[0-9a-zA-Z]+)/tags/?$", console_api.ab_tags),
     url(r"^console/addressbooks/(?P<guid>[0-9a-zA-Z]+)/tags/(?P<name>[^/]+)/?$", console_api.ab_tag_detail),
+    url(r"^console/addressbooks/(?P<guid>[0-9a-zA-Z]+)/members/?$", console_api.ab_members),
     url(r"^console/groups/?$", console_api.groups),
     url(r"^console/groups/(?P<guid>[0-9a-zA-Z]+)/?$", console_api.group_detail),
     url(r"^console/groups/(?P<guid>[0-9a-zA-Z]+)/members/?$", console_api.group_members),

@@ -2,13 +2,14 @@
 
 双击或直接执行生成的 rustdesk-api-server 可执行文件即可启动：
 - 数据（SQLite、录像、日志）保存在可执行文件旁的 data/ 目录；
-- 首次运行自动生成并保存 SECRET_KEY 到 data/secret_key；
+- 首次运行自动生成并保存 SECRET_KEY / SECRET_ENCRYPTION_KEY 到可执行文件旁的 secrets/；
 - 默认监听 0.0.0.0:21114，可用 PORT 环境变量覆盖；
 - 可选的 .env 放在可执行文件旁（DATA_DIR 也可指向别处）。
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import secrets
 import shutil
@@ -74,6 +75,26 @@ def _read_or_create_secret(path: Path, factory) -> str:
     raise SystemExit(f"[rustdesk-api] 无法读取或创建密钥文件 {path}，请检查数据目录权限。")
 
 
+def _move_legacy_secret(old: Path, new: Path) -> None:
+    """把旧版 data/secret_key 移出备份目录，保留原值以免已有会话与密文失效。"""
+    if not old.exists():
+        return
+    if new.exists():
+        # 新密钥已生效时旧文件只是残留；删除它，避免继续随 data/ 备份泄露。
+        old.unlink(missing_ok=True)
+        return
+    try:
+        os.replace(old, new)
+    except OSError:
+        # 跨文件系统时才需要复制；先写新文件再删旧文件，避免中途丢失唯一副本。
+        new.write_text(old.read_text(encoding="utf-8"), encoding="utf-8")
+        try:
+            new.chmod(0o600)
+        except OSError:
+            pass
+        old.unlink(missing_ok=True)
+
+
 def _app_home() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
@@ -98,6 +119,13 @@ def _ensure_webclient(home: Path, data_dir: Path) -> Path:
     shutil.rmtree(staging, ignore_errors=True)
     staging.mkdir(parents=True)
     try:
+        checksum = packages[-1].with_name(packages[-1].name + ".sha256")
+        if not checksum.exists():
+            raise ValueError("Web 客户端安装包缺少 SHA-256 校验文件")
+        expected = checksum.read_text(encoding="ascii").split()[0].lower()
+        actual = hashlib.sha256(packages[-1].read_bytes()).hexdigest()
+        if actual != expected:
+            raise ValueError("Web 客户端安装包 SHA-256 校验失败")
         with tarfile.open(packages[-1], "r:gz") as archive:
             try:
                 archive.extractall(staging, filter="data")  # Python 3.12+
@@ -129,14 +157,20 @@ def _prepare_environment(home: Path) -> Path:
         pass
 
     data_dir = Path(os.environ.get("DATA_DIR") or home / "data").resolve()
+    secrets_dir = Path(os.environ.get("SECRETS_DIR") or home / "secrets").resolve()
     try:
         data_dir.mkdir(parents=True, exist_ok=True)
+        secrets_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            secrets_dir.chmod(0o700)
+        except OSError:
+            pass
         for sub in ("db", "records", "logs"):
             (data_dir / sub).mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise SystemExit(
-            f"[rustdesk-api] 无法创建数据目录 {data_dir}：{exc}\n"
-            "请检查路径是否存在、是否有写权限，或通过 DATA_DIR 指定其他目录。"
+            f"[rustdesk-api] 无法创建数据目录 {data_dir} 或密钥目录 {secrets_dir}：{exc}\n"
+            "请检查路径是否存在、是否有写权限，或通过 DATA_DIR / SECRETS_DIR 指定其他目录。"
         ) from exc
 
     # 打包版要让数据库、日志落到可执行文件旁，而不是临时解包目录。
@@ -146,10 +180,26 @@ def _prepare_environment(home: Path) -> Path:
     # 独立运行时默认允许本机与探测到的局域网地址；可用 .env 覆盖为具体域名。
     os.environ.setdefault("ALLOWED_HOSTS", _default_allowed_hosts())
 
+    key_file = secrets_dir / "secret_key"
+    _move_legacy_secret(data_dir / "secret_key", key_file)
     if not os.environ.get("SECRET_KEY"):
-        key_file = data_dir / "secret_key"
         key = _read_or_create_secret(key_file, lambda: secrets.token_urlsafe(50))
         os.environ["SECRET_KEY"] = key
+
+    if not os.environ.get("SECRET_ENCRYPTION_KEY"):
+        encryption_file = secrets_dir / "encryption_key"
+        encryption_existed = encryption_file.exists()
+        encryption_key = _read_or_create_secret(encryption_file, lambda: secrets.token_urlsafe(50))
+        os.environ["SECRET_ENCRYPTION_KEY"] = encryption_key
+        if not encryption_existed:
+            # 旧版未单独配置加密密钥时由 SECRET_KEY 派生；把旧值加入轮换列表，
+            # 否则升级后数据库中已有的 v2 密文会无法解密。
+            previous = os.environ.get("SECRET_KEY", "")
+            if previous and previous != encryption_key:
+                old_keys = [item.strip() for item in os.environ.get("SECRET_ENCRYPTION_OLD_KEYS", "").split(",") if item.strip()]
+                if previous not in old_keys:
+                    old_keys.append(previous)
+                os.environ["SECRET_ENCRYPTION_OLD_KEYS"] = ",".join(old_keys)
 
     # 首次初始化需要部署密钥，避免同一局域网内他人抢先创建管理员。
     if not os.environ.get("WEB_SETUP_TOKEN"):

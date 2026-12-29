@@ -19,12 +19,16 @@ map $http_origin $rd_ws_origin_host {
 # 基础洪泛限流；Django 内仍有账号/IP 级登录与匿名接口限流。
 limit_req_zone $binary_remote_addr zone=rd_general:10m rate=20r/s;
 limit_conn_zone $binary_remote_addr zone=rd_conn:10m;
+# 访问日志只记录不含查询串的路径，避免 OIDC code/state 等凭据落入日志。
+log_format rd_safe '$remote_addr - $remote_user [$time_local] '
+                 '"$request_method $uri $server_protocol" $status $body_bytes_sent '
+                 '"$http_referer" "$http_user_agent"';
 server {
     listen __APP_PORT__;
     server_name _;
     server_tokens off;
     absolute_redirect off;
-    access_log /dev/stdout;
+    access_log /dev/stdout rd_safe;
     error_log /dev/stderr warn;
     client_max_body_size 16m;
 
@@ -145,6 +149,7 @@ server {
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
         proxy_set_header Host $rd_host;
+        proxy_set_header Cookie $http_cookie;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For __XFF_VALUE__;
         proxy_set_header X-Forwarded-Proto $rd_forwarded_proto;
@@ -163,6 +168,7 @@ server {
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
         proxy_set_header Host $rd_host;
+        proxy_set_header Cookie $http_cookie;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For __XFF_VALUE__;
         proxy_set_header X-Forwarded-Proto $rd_forwarded_proto;

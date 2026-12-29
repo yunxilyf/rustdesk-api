@@ -1,10 +1,12 @@
 """Bearer authentication for the RustDesk client API."""
 
+import base64
+import hashlib
+import hmac
 import secrets
 from datetime import timedelta
 
 from django.conf import settings
-from django.db.models import Q
 from django.utils import timezone
 
 from .models_user import UserProfile
@@ -13,13 +15,30 @@ from .models_work import RustDeskToken
 # token_urlsafe(32) produces 43 characters. Legacy 32-character md5 tokens are
 # intentionally rejected: they were predictable and are deleted by migration.
 TOKEN_LENGTH = 43
+WEB_TOKEN_UUID = "web-session"
 
 
 def generate_token():
     return secrets.token_urlsafe(32)
 
 
-def _bearer_value(request):
+def hash_token(value: str) -> str:
+    """长期令牌只保存 SHA-256 哈希，数据库泄漏无法直接得到 Bearer 明文。"""
+    return hashlib.sha256(str(value).encode("utf-8")).hexdigest()
+
+
+def derive_web_token(session_key: str) -> str:
+    """由控制台会话密钥与服务端密钥确定性派生 Web 令牌，刷新时无需回读明文。"""
+    material = getattr(settings, "SECRET_ENCRYPTION_KEY", "") or settings.SECRET_KEY
+    digest = hmac.new(
+        str(material).encode("utf-8"),
+        b"rustdesk-api:web-token:v1:" + str(session_key).encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+    return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+
+
+def bearer_value(request):
     header = request.headers.get("Authorization", "").strip()
     if not header:
         return ""
@@ -29,29 +48,51 @@ def _bearer_value(request):
     return parts[1].strip()
 
 
-def issue_token(user, rid, uuid):
-    """为已认证用户签发/复用客户端令牌（登录与 OIDC 共用）。"""
+_bearer_value = bearer_value
+
+
+def issue_token(user, rid, uuid, expires_at=None, *, token_value=None):
+    """为已认证用户签发客户端令牌（登录/OIDC/Web 共用）；只把哈希写入数据库。
+
+    返回值附带 ``plain_token`` 属性供本次响应使用。普通令牌每次签发都轮换；
+    Web 令牌可由调用方提供会话派生的确定性值，从而支持刷新复用。
+    """
     now = timezone.now()
     token = RustDeskToken.objects.filter(uid=user.id, rid=rid).first()
     if token is None:
         token = RustDeskToken(uid=user.id, rid=rid)
-    if len(token.access_token) != TOKEN_LENGTH or token.uuid != uuid or (token.expires_at and token.expires_at <= now):
-        token.access_token = generate_token()
+    value = token_value or generate_token()
+    if len(value) != TOKEN_LENGTH:
+        raise ValueError("client token must be 43 characters")
+    token.access_token = ""
+    token.token_hash = hash_token(value)
     token.username = user.username[: RustDeskToken._meta.get_field("username").max_length]
     token.uuid = uuid
-    token.expires_at = now + timedelta(seconds=settings.TOKEN_TTL_SECONDS)
+    expires = now + timedelta(seconds=settings.TOKEN_TTL_SECONDS)
+    if expires_at is not None and expires_at < expires:
+        expires = expires_at
+    token.expires_at = max(expires, now + timedelta(seconds=1))
     token.save()
+    token.plain_token = value
     return token
 
 
 def authenticate_client(request, *, renew=True):
-    value = _bearer_value(request)
+    value = bearer_value(request)
     if len(value) != TOKEN_LENGTH:
         return None, None
 
     now = timezone.now()
-    valid = Q(expires_at__isnull=True) | Q(expires_at__gt=now)
-    token = RustDeskToken.objects.filter(valid, access_token=value).first()
+    digest = hash_token(value)
+    token = RustDeskToken.objects.filter(expires_at__gt=now, token_hash=digest).first()
+    if token is None:
+        # 兼容尚未完成 0028 迁移的旧行：命中后立即就地转为哈希存储。
+        legacy = RustDeskToken.objects.filter(expires_at__gt=now, access_token=value).first()
+        if legacy is not None:
+            legacy.token_hash = digest
+            legacy.access_token = ""
+            legacy.save(update_fields=["token_hash", "access_token"])
+            token = legacy
     if token is None:
         return None, None
 
@@ -60,9 +101,10 @@ def authenticate_client(request, *, renew=True):
         return None, None
 
     renew_before = now + timedelta(seconds=settings.HEARTBEAT_TOKEN_REFRESH_SECONDS)
-    if renew and (token.expires_at is None or token.expires_at < renew_before):
+    if renew and token.uuid != WEB_TOKEN_UUID and token.expires_at is not None and token.expires_at < renew_before:
         # 绑定读取时的 expires_at，避免管理员在两步之间把令牌改为过期后被续回。
         RustDeskToken.objects.filter(pk=token.pk, expires_at=token.expires_at).update(
             expires_at=now + timedelta(seconds=settings.TOKEN_TTL_SECONDS)
         )
+    token.plain_token = value
     return token, user

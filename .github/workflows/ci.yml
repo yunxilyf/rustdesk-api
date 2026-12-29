@@ -40,7 +40,7 @@ jobs:
       - name: 部署脚本与网页包完整性检查
         run: |
           python - <<'PY'
-          import os, tarfile
+          import hashlib, os, tarfile
           from pathlib import Path
 
           for rel in (
@@ -57,6 +57,11 @@ jobs:
           bundles = sorted(Path("deploy/web").glob("rustdesk-web-*.tar.gz"))
           assert bundles, "Missing deploy/web/rustdesk-web-*.tar.gz"
           bundle = bundles[-1]
+          checksum_file = Path(str(bundle) + ".sha256")
+          assert checksum_file.is_file(), f"Missing checksum file: {checksum_file}"
+          expected = checksum_file.read_text(encoding="utf-8").split()[0]
+          actual = hashlib.sha256(bundle.read_bytes()).hexdigest()
+          assert actual == expected, f"Checksum mismatch: {bundle}"
           names = set()
           with tarfile.open(bundle, "r:gz") as tf:
               for m in tf.getmembers():

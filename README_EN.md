@@ -4,7 +4,7 @@ Optional third-party sign-in with multiple providers side by side — generic OI
 
 [简体中文](README.md) · [Deployment guide](docs/deployment.md) · [Web client](docs/webclient.md) · [Client API](docs/client_api_contract.md) · [Console API](docs/console_api.md) · [OIDC sign-in](docs/oidc.md)
 
-A Django API server, Vue/TDesign console (with light/dark/system themes and Chinese/English switching), and built-in Web client for self-hosted RustDesk. It adds accounts, address books, device ownership (unowned devices are auto-claimed on first client login), browser remote desktop (shared session login, instant disconnect on logout, personal address book saved-password autofill), and connection/file audit logs to an existing hbbs/hbbr deployment.
+A Django API server, Vue/TDesign console (with light/dark/system themes and Chinese/English switching), and built-in Web client for self-hosted RustDesk. It adds accounts, address books, device ownership (assigned by an administrator by default), browser remote desktop (shared session login, instant disconnect on logout, personal address book saved-password autofill), and connection/file audit logs to an existing hbbs/hbbr deployment.
 
 [![CI](https://github.com/yunxilyf/rustdesk-api/actions/workflows/ci.yml/badge.svg)](https://github.com/yunxilyf/rustdesk-api/actions/workflows/ci.yml)
 ![RustDesk 1.5.x](https://img.shields.io/badge/RustDesk-1.5.x-0A5BE0)
@@ -77,7 +77,7 @@ To build from source, configure `.env` in the checkout, create and authorize the
 ## Upgrade notes
 
 - Production needs a private random `SECRET_KEY`. Rotate any administrator password set using the old default.
-- **The client polling OIDC flow is disabled by default**: the server cannot prove that the polling client is the browser that completed login, so a forwarded login link could let another party collect the token. Console (browser) OIDC login is unaffected. Set `OIDC_CLIENT_FLOW=1` only after accepting that risk.
+- **The client polling OIDC flow is disabled by default**: the server cannot prove that the polling client is the browser that completed login, so a forwarded login link could let another party collect the token. Console (browser) OIDC login is unaffected. Set `OIDC_CLIENT_FLOW=1` only after accepting that risk; when enabled, the start, callback and polling requests must also come from the same source IP.
 - Clients using old-format tokens need to sign in again. Requests carrying a valid Bearer token can renew it before expiry.
 - Use `ensure_admin` for initial setup. Web setup requires a separate `WEB_SETUP_TOKEN` while the database is empty.
 - Legacy server recording uploads are disabled. Switch-grant requests return a denial until signature verification is implemented.

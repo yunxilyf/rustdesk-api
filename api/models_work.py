@@ -16,7 +16,11 @@ class RustDeskToken(models.Model):
     rid = models.CharField(verbose_name=_("RustDesk ID"), max_length=16)
     uid = models.CharField(verbose_name=_("用户ID"), max_length=16)
     uuid = models.CharField(verbose_name=_("uuid"), max_length=60)
+    # 旧字段保留用于迁移兼容；新版本不再写入明文令牌。
     access_token = models.CharField(verbose_name=_("access_token"), max_length=60, blank=True, db_index=True)
+    token_hash = models.CharField(
+        verbose_name=_("令牌哈希"), max_length=64, blank=True, default="", db_index=True
+    )
     create_time = models.DateTimeField(verbose_name=_("登录时间"), auto_now_add=True)
     expires_at = models.DateTimeField(verbose_name=_("过期时间"), null=True, blank=True, db_index=True)
 
@@ -58,7 +62,7 @@ class RustDeskPeer(models.Model):
     """Pees"""
 
     uid = models.CharField(verbose_name=_("用户ID"), max_length=16, db_index=True)
-    rid = models.CharField(verbose_name=_("客户端ID"), max_length=60, db_index=True)
+    rid = models.CharField(verbose_name=_("客户端ID"), max_length=60, unique=True)
     username = models.CharField(verbose_name=_("系统用户名"), max_length=20)
     hostname = models.CharField(verbose_name=_("操作系统名"), max_length=30)
     alias = models.CharField(verbose_name=_("别名"), max_length=30)

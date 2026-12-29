@@ -85,7 +85,15 @@ admin.site.register(DeviceGroup, DeviceGroupAdmin)
 admin.site.register(DeviceRecord, DeviceRecordAdmin)
 admin.site.register(SwitchGrant, SwitchGrantAdmin)
 admin.site.register(AddressBookTag)
-admin.site.register(AddressBookPeer)
+@admin.register(AddressBookPeer)
+class AddressBookPeerAdmin(admin.ModelAdmin):
+    list_display = ("rid", "ab", "alias", "hostname", "has_password")
+    search_fields = ("rid", "alias", "hostname", "ab__name")
+    exclude = ("password",)
+
+    @admin.display(boolean=True, description="已设置密码")
+    def has_password(self, obj):
+        return bool(obj.password)
 admin.site.register(DeviceGroupPeer)
 
 

@@ -47,10 +47,6 @@ def user_register(request):
     if not UserProfile.objects.exists():
         result["msg"] = _("系统尚未初始化，请先创建管理员。")
         return JsonResponse(result)
-    if throttle.too_many("register", request, settings.REGISTER_MAX_PER_HOUR, 3600):
-        result["msg"] = _("注册过于频繁，请稍后再试")
-        return JsonResponse(result, status=429)
-    throttle.hit("register", request, 3600)
 
     username = request.POST.get("user", "")
     password1 = request.POST.get("pwd", "")
@@ -68,10 +64,15 @@ def user_register(request):
         from django.core.exceptions import ValidationError
 
         try:
-            validate_password(password1)
+            validate_password(password1, UserProfile(username=username))
         except ValidationError as exc:
             result["msg"] = " ".join(exc.messages)
             return JsonResponse(result)
+
+    if throttle.too_many("register", request, settings.REGISTER_MAX_PER_HOUR, 3600):
+        result["msg"] = _("该网络注册次数已达上限，请稍后再试或联系管理员")
+        return JsonResponse(result, status=429)
+    throttle.hit("register", request, 3600)
 
     if UserProfile.objects.filter(username=username).exists():
         result["msg"] = _("用户名已存在。")

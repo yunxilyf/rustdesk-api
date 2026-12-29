@@ -111,7 +111,7 @@ RUSTDESK_KEY=<hbbs 的 id_ed25519.pub 内容>
 1. 下载后解压覆盖 `/opt/rustdesk-api/webroot/web`（保留上一版目录便于回滚）。
 2. `rd-config.js` 由 API 服务动态下发，不需要改包内文件；只需在 `.env` 配好 `RUSTDESK_KEY`。
 3. 包内已包含 1.5.3 的 Flutter 壳、Web 核心、字体与图标；升级时整体替换即可，会话鉴权与 nginx 配置不变。
-4. 校验包完整性：部署前可执行 `sha256sum deploy/web/rustdesk-web-1.5.3.tar.gz` 并记录，便于回滚时核对。
+4. 校验包完整性：仓库随包提供 `deploy/web/rustdesk-web-1.5.3.tar.gz.sha256`；`install-web.sh`、容器 `entrypoint.sh` 与独立部署脚本会在解压前强制校验，**校验文件缺失或摘要不匹配都会拒绝安装**，CI 也会校验该摘要；也可手工运行 `sha256sum -c deploy/web/rustdesk-web-1.5.3.tar.gz.sha256`。
 
 > 该组件基于 AGPL-3.0 的 temandroid/rustdesk-web；网页页脚保留 “Source (AGPL-3.0)” 入口。
 > 如对外再分发本站点包，请同时提供对应源码（或书面 offer），以满足 AGPL 要求。

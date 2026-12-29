@@ -19,6 +19,7 @@ import urllib.parse
 
 from django.core.management.base import BaseCommand, CommandError
 
+from api import client_auth
 from api.models_user import UserProfile
 from api.models_work import RustDesDevice, RustDeskToken
 
@@ -50,7 +51,8 @@ class Command(BaseCommand):
             rid=rid, uuid=uuid, hostname="BENCH", cpu="bench", memory="16G", os="Windows", version="1.5.3"
         )
         token_value = secrets.token_urlsafe(32)
-        RustDeskToken.objects.create(username=username, uid=str(user.id), rid=rid, uuid=uuid, access_token=token_value)
+        token_hash = client_auth.hash_token(token_value)
+        RustDeskToken.objects.create(username=username, uid=str(user.id), rid=rid, uuid=uuid, token_hash=token_hash)
 
         body = json.dumps({"id": rid, "uuid": uuid, "ver": "1.5.3"})
         try:
@@ -76,7 +78,7 @@ class Command(BaseCommand):
             )
         finally:
             if not options["keep"]:
-                RustDeskToken.objects.filter(access_token=token_value).delete()
+                RustDeskToken.objects.filter(token_hash=token_hash).delete()
                 RustDesDevice.objects.filter(rid=rid).delete()
                 user.delete()
 

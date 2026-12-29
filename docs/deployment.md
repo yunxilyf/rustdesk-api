@@ -44,9 +44,10 @@ GitHub Releases 提供 PyInstaller 免安装包（目录形式，内含可执行
 | Windows x64 | `rustdesk-api-server-<版本>-windows-x64.zip` | 解压后进入目录，双击 `rustdesk-api-server.exe` |
 
 - 数据目录：可执行文件旁的 `data/`（`db/db.sqlite3`、`records/`、`logs/`），可用 `DATA_DIR` 覆盖。
-- 首次启动自动生成 `data/secret_key`；默认监听 `0.0.0.0:21114`，可用 `PORT` 覆盖。
+- 密钥目录：可执行文件旁的 `secrets/`（`secret_key`、`encryption_key`，权限 0700/0600），可用 `SECRETS_DIR` 覆盖；与 `data/` 分开存放，避免随数据备份一起流出。
+- 首次启动自动生成 `secrets/secret_key` 与 `secrets/encryption_key`；旧版 `data/secret_key` 会迁移到 `secrets/`。默认监听 `0.0.0.0:21114`，可用 `PORT` 覆盖。
 - 默认只允许本机、启动时探测到的局域网 IP 与本机主机名；对外提供服务时在 `.env` 的 `ALLOWED_HOSTS` 中显式填写域名或公网 IP，修改配置参考[配置](#3-配置)。
-- 升级：替换可执行文件，保留 `data/`，启动时自动迁移。
+- 升级：替换可执行文件，保留 `data/` 与 `secrets/`，启动时自动迁移。
 - 构建：打 `v*` tag 触发 `.github/workflows/standalone.yml`；也可在 Actions 页面手动运行。
 
 ## 3. 配置
@@ -65,7 +66,9 @@ python -c "import secrets;print('SECRET_KEY='+secrets.token_urlsafe(50))"
 |---|---|---|
 | `DEBUG` | `0` | 关闭调试，避免泄露堆栈 |
 | `SECRET_KEY` | 至少 50 个随机字符 | `DEBUG=0` 时启动必填，缺失或使用旧默认值会直接拒绝启动 |
-| `SECRET_ENCRYPTION_KEY` | 独立随机长串 | 可选：加密数据库中的 OAuth/OIDC 客户端密钥与 OIDC 令牌；不填由 `SECRET_KEY` 派生。升级前确定；新增独立的该值或更换它/`SECRET_KEY` 都会使既有密文失效，需要重新录入第三方登录密钥 |
+| `SECRET_ENCRYPTION_KEY` | 独立随机长串 | 可选：加密数据库中的 OAuth/OIDC 客户端密钥、OIDC 令牌等敏感字段；不填由 `SECRET_KEY` 派生。首次设置后不要随意更换 |
+| `SECRET_ENCRYPTION_OLD_KEYS` | 轮换期间临时填写 | 可选：逗号分隔的旧加密主密钥。密钥轮换时保留旧值直到旧密文全部迁移，轮换完成后移除；旧值仍可解密但不会用于新密文 |
+| `SECRETS_DIR` | `./secrets` | 仅免安装包/源码直跑：保存 `secret_key`、`encryption_key`；应与 `DATA_DIR` 分离 |
 | `ALLOWED_HOSTS` | `rd.example.com,127.0.0.1` | 允许的域名与本机健康探测地址 |
 | `CSRF_TRUSTED_ORIGINS` | `https://rd.example.com` | 控制台/后台的来源 |
 | `HTTPS` | `1` | 开启 Secure Cookie、HSTS、SSL 跳转 |
@@ -79,7 +82,7 @@ python -c "import secrets;print('SECRET_KEY='+secrets.token_urlsafe(50))"
 | `WEBCLIENT_ROOT` | `/app/webroot/web` | 免安装包 / 直连模式由 Django 提供 `/web/` 时的静态目录；Docker 内置 nginx 使用 `WEBROOT` |
 | `WEBCLIENT_AUTO_INSTALL` | `1` | 容器启动时自动解压内置网页远控包到 `WEBROOT`；升级用 `WEBCLIENT_FORCE_UPDATE=1` |
 | `HBBS_WS` / `HBBR_WS` | `host.docker.internal:21118/21119` | 容器内置 nginx 代理 `/ws/id` 与 `/ws/relay` 的上游地址 |
-| `CACHE_URL` | `redis://127.0.0.1:6379/0` | 多进程时限流需要（有 Redis 时） |
+| `CACHE_URL` | `redis://127.0.0.1:6379/0` | 可选：配置后优先使用 Redis；连接初始化或运行失败时限流/缓存按安全策略降级，建议先用健康检查确认可用 |
 | `CACHE_BACKEND` | `db` | 没有 Redis 时的共享缓存；Docker 入口脚本会自动建 `rustdesk_cache` 表，裸机部署请手动执行 `python manage.py createcachetable`（免安装包已内置） |
 | `HEALTH_TOKEN` | 随机串 | 远端监控读取健康检查详情时带的 `X-Health-Token` |
 | `ALLOW_REGISTRATION` | `0` | 关闭自助注册，由管理员建号 |
@@ -88,9 +91,11 @@ python -c "import secrets;print('SECRET_KEY='+secrets.token_urlsafe(50))"
 | `LOGIN_IP_MAX_ATTEMPTS` | `30` | 同一 IP 对登录/注册接口的总失败上限（防撞库；Redis/数据库缓存下跨进程生效） |
 | `LOGIN_LOCK_SECONDS` | `300` | 锁定时长（秒） |
 | `SYSTEMINFO_RATE_LIMIT` / `HEARTBEAT_RATE_LIMIT` / `AUDIT_RATE_LIMIT` | `300` / `600` / `300` | 匿名接口每 IP 每分钟上限；0 表示关闭 |
-| `OIDC_CLIENT_FLOW` | `0` | 是否启用客户端轮询式第三方登录；默认关闭以免登录 state 被转发后由他人取走令牌，控制台网页第三方登录不受影响 |
+| `OIDC_CLIENT_FLOW` | `0` | 是否启用客户端轮询式第三方登录；默认关闭以免登录 state 被转发后由他人取走令牌。开启后发起、回调和轮询必须来自同一来源 IP；控制台网页第三方登录不受影响 |
+| `AUTO_BIND_ON_LOGIN` | `0` | 登录时自动绑定未归属设备；默认关闭，匿名 sysinfo 可被伪造预占，建议由管理员在控制台分配 |
+| `SYSINFO_ALLOW_PRESETS` | `0` | 是否允许 sysinfo 的 `preset-*` 字段改名/建共享地址簿/分组；仅对已归属且 UUID 匹配的设备生效，匿名设备即使开启也拒绝 |
 | `TOKEN_TTL_SECONDS` | `2592000` | 客户端令牌有效期（30 天）；有效令牌随认证请求续期 |
-| `REGISTER_MAX_PER_HOUR` | `10` | 每个 IP 每小时注册上限（开启注册时生效） |
+| `REGISTER_MAX_PER_HOUR` | `10` | 每个 IP 每小时注册提交上限（开启注册时生效）；用户名/密码格式或强度校验失败不消耗额度，共享出口 IP 下可适当调高 |
 | `SETUP_MAX_PER_HOUR` | `10` | 每个 IP 每小时初始化尝试上限 |
 | `HEARTBEAT_TOKEN_REFRESH_SECONDS` | `86400` | 剩余不足该秒数时续期，避免频繁写库 |
 | `DATABASE_TYPE` | `SQLITE`/`MYSQL`/`POSTGRES` | 连接信息用 `DB_NAME/DB_USER/DB_PASSWORD/DB_HOST/DB_PORT`（兼容旧 `MYSQL_*`） |
@@ -223,7 +228,7 @@ server {
 ```bash
 # 公网只返回 {"status":"ok"}；本机或带 HEALTH_TOKEN 才返回版本/数据库/缓存详情
 curl -fsS https://rd.example.com/api/health
-# {"status":"ok","version":"v1.2.3","database":"ok","cache":"ok",
+# {"status":"ok","version":"v1.2.4","database":"ok","cache":"ok",
 #  "cache_backend":"redis","debug":false}
 ```
 
@@ -248,6 +253,7 @@ python manage.py doctor --json   # 机器可读，适合接监控或发布流水
 | MySQL | `mysqldump --single-transaction rustdesk > backup.sql` |
 | 录像 | 备份 `RECORD_ROOT`（可按保留期清理） |
 | 配置 | `.env`、nginx 配置、证书 |
+| 密钥 | 独立备份 `secrets/` 或环境变量中的 `SECRET_KEY`/`SECRET_ENCRYPTION_KEY`；不要与 `data/` 数据备份存放在同一可读位置。丢失后 OAuth/OIDC 已保存密钥与 OIDC 令牌无法解密 |
 
 恢复：先恢复数据库，再 `migrate`，最后放回录像目录；跨版本恢复前先读升级说明。
 
@@ -267,6 +273,13 @@ curl -fsS https://rd.example.com/api/health
 
 升级前先备份数据库并检查 `SECRET_KEY`。迁移会删除所有旧版 32 位令牌，所有客户端需要重新登录一次；使用过旧版初始密码的管理员需轮换密码。
 
+本版本的数据迁移还会：
+
+- `0025` 按 `rid` 去重 `RustDeskPeer`，只保留最小 id 的设备归属记录；升级前请确认重复记录中的备注/别名是否需要人工保留。
+- `0026` 把 `expires_at=NULL` 的旧客户端令牌置为立即过期，升级后这些客户端需要重新登录；同时创建共享地址簿成员表和缓存表。
+- `0027` 加密共享地址簿遗留密码，并清理个人地址簿中不再使用的明文 `password` 字段（个人簿 `rhash` 保留）。
+- `0028` 把旧客户端令牌的明文列转换为 SHA-256 哈希并清空明文列；所有旧令牌需要重新登录，服务端不再保存可直接使用的 Bearer 明文。
+
 ## 10. 安全清单
 
 - [ ] `SECRET_KEY` 已替换，且不进入版本库
@@ -278,7 +291,9 @@ curl -fsS https://rd.example.com/api/health
 - [ ] 录像目录磁盘配额与保留策略
 - [ ] 日志接入集中采集，保留 ≥30 天
 - [ ] 定期备份数据库与录像，做过恢复演练
+- [ ] 密钥目录/环境变量单独加密备份，不与数据目录放在同一可读位置
 - [ ] 依赖定期升级（`pip list --outdated`、`npm audit`）
+- [ ] 加密主密钥轮换使用 `python manage.py rotate_secrets --dry-run` 预检，确认后执行 `python manage.py rotate_secrets`；完成后从 `SECRET_ENCRYPTION_OLD_KEYS` 移除旧值并重启
 
 ## 11. 多进程 / 多实例注意事项
 

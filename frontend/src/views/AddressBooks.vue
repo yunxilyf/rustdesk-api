@@ -102,11 +102,14 @@
                 {{ t('addressbooks.detailMeta', { owner: currentBook.owner || t('common.none'), time: currentBook.updated_at || '-' }) }}
               </div>
             </div>
-            <div v-if="canEditAb">
-              <t-button variant="text" theme="primary" size="small" @click="openAbDialog(currentBook)">
+            <div v-if="canEditAb || canManageAb">
+              <t-button v-if="!currentBook.is_personal && canManageAb" variant="text" theme="primary" size="small" @click="openMembersDialog">
+                {{ t('addressbooks.membersBtn') }}
+              </t-button>
+              <t-button v-if="canEditAb" variant="text" theme="primary" size="small" @click="openAbDialog(currentBook)">
                 {{ t('addressbooks.rename') }}
               </t-button>
-              <t-popconfirm v-if="!currentBook.is_personal" :content="t('addressbooks.deleteBookConfirm')" @confirm="removeBook">
+              <t-popconfirm v-if="!currentBook.is_personal && canEditAb" :content="t('addressbooks.deleteBookConfirm')" @confirm="removeBook">
                 <t-button variant="text" theme="danger" size="small">{{ t('common.delete') }}</t-button>
               </t-popconfirm>
             </div>
@@ -127,7 +130,7 @@
                 </t-input>
                 <t-button variant="outline" @click="loadPeers">{{ t('common.search') }}</t-button>
                 <div class="spacer" />
-                <t-button theme="primary" @click="openPeerDialog()">
+                <t-button v-if="canWriteAb" theme="primary" @click="openPeerDialog()">
                   <template #icon><t-icon name="add" /></template>
                   {{ t('addressbooks.addPeerBtn') }}
                 </t-button>
@@ -180,7 +183,7 @@
                     icon="book"
                     :title="peerKeyword ? t('addressbooks.noMatch') : t('addressbooks.emptyPeers')"
                     :hint="peerKeyword ? '' : t('addressbooks.emptyPeersHint')"
-                    :action-text="peerKeyword ? t('common.clearFilter') : t('addressbooks.addPeerBtn')"
+                    :action-text="peerKeyword ? t('common.clearFilter') : canWriteAb ? t('addressbooks.addPeerBtn') : ''"
                     @action="peerKeyword ? clearPeerSearch() : openPeerDialog()"
                   />
                 </template>
@@ -211,7 +214,7 @@
                       <span>{{ t('addressbooks.passwordSaved') }}</span>
                     </span>
                   </div>
-                  <div class="mobile-card-actions">
+                  <div v-if="canWriteAb" class="mobile-card-actions">
                     <t-button variant="text" theme="primary" size="small" @click="openPeerDialog(row)">{{ t('common.edit') }}</t-button>
                     <t-popconfirm :content="t('addressbooks.removePeerConfirm')" @confirm="removePeer(row)">
                       <t-button variant="text" theme="danger" size="small">{{ t('common.remove') }}</t-button>
@@ -224,7 +227,7 @@
                   icon="book"
                   :title="peerKeyword ? t('addressbooks.noMatch') : t('addressbooks.emptyPeers')"
                   :hint="peerKeyword ? '' : t('addressbooks.emptyPeersHint')"
-                  :action-text="peerKeyword ? t('common.clearFilter') : t('addressbooks.addPeerBtn')"
+                  :action-text="peerKeyword ? t('common.clearFilter') : canWriteAb ? t('addressbooks.addPeerBtn') : ''"
                   @action="peerKeyword ? clearPeerSearch() : openPeerDialog()"
                 />
               </div>
@@ -233,7 +236,7 @@
             <t-tab-panel value="tags" :label="t('addressbooks.tabTags', { count: tags.length })">
               <div class="toolbar mt-md">
                 <div class="spacer" />
-                <t-button theme="primary" @click="openTagDialog()">
+                <t-button v-if="canWriteAb" theme="primary" @click="openTagDialog()">
                   <template #icon><t-icon name="add" /></template>
                   {{ t('addressbooks.addTagBtn') }}
                 </t-button>
@@ -254,7 +257,7 @@
                     icon="book"
                     :title="t('addressbooks.emptyTags')"
                     :hint="t('addressbooks.emptyTagsHint')"
-                    :action-text="t('addressbooks.addTagBtn')"
+                    :action-text="canWriteAb ? t('addressbooks.addTagBtn') : ''"
                     @action="openTagDialog()"
                   />
                 </template>
@@ -384,6 +387,35 @@
         </t-form-item>
       </t-form>
     </t-dialog>
+
+    <t-dialog
+      v-model:visible="memberDialog"
+      width="620px"
+      :header="t('addressbooks.membersTitle')"
+      :footer="false"
+    >
+      <p class="field-hint">{{ t('addressbooks.memberHint') }}</p>
+      <InlineError v-if="memberError" :message="memberError" @retry="loadMembers" />
+      <div v-if="memberLoading" class="mobile-loading"><t-loading size="small" /><span>{{ t('common.loading') }}</span></div>
+      <template v-else>
+        <div v-if="members.length" class="member-list">
+          <div v-for="m in members" :key="m.user_id" class="member-row">
+            <div class="member-name">
+              <strong>{{ m.display_name }}</strong>
+              <span class="muted">{{ m.username }}</span>
+            </div>
+            <t-select v-model="m.permission" :options="memberPermOptions" size="small" @change="saveMemberPermission(m)" />
+            <t-button variant="text" theme="danger" size="small" @click="removeMember(m)">{{ t('addressbooks.removeMember') }}</t-button>
+          </div>
+        </div>
+        <div v-else class="empty-state">{{ t('addressbooks.noMembers') }}</div>
+        <div class="member-add">
+          <t-select v-model="memberForm.user_id" :options="memberUserOptions" filterable clearable :placeholder="t('addressbooks.selectUser')" />
+          <t-select v-model="memberForm.permission" :options="memberPermOptions" />
+          <t-button theme="primary" @click="addMember">{{ t('addressbooks.addMember') }}</t-button>
+        </div>
+      </template>
+    </t-dialog>
   </div>
 </template>
 
@@ -421,9 +453,9 @@ const books = ref([])
 const bookFilter = ref('')
 const currentGuid = ref('')
 const currentBook = computed(() => books.value.find((b) => b.guid === currentGuid.value) || null)
-const canEditAb = computed(
-  () => isAdmin.value || (currentBook.value && currentBook.value.owner_id === store.user?.id),
-)
+const canEditAb = computed(() => !!currentBook.value && (isAdmin.value || currentBook.value.permission >= 3))
+const canManageAb = computed(() => !!currentBook.value && (isAdmin.value || currentBook.value.permission >= 3))
+const canWriteAb = computed(() => !!currentBook.value && (isAdmin.value || currentBook.value.permission >= 2))
 
 const filteredBooks = computed(() => {
   const kw = bookFilter.value.trim().toLowerCase()
@@ -459,12 +491,12 @@ const peerColumns = computed(() => [
   { colKey: 'has_password', title: t('addressbooks.colSharedPassword'), width: 88 },
   { colKey: 'tags', title: t('addressbooks.colTags'), width: 112 },
   { colKey: 'note', title: t('common.note'), minWidth: 100, ellipsis: true },
-  { colKey: 'op', title: t('common.actions'), width: 112 },
+  ...(canWriteAb.value ? [{ colKey: 'op', title: t('common.actions'), width: 112 }] : []),
 ])
 
 const tagColumns = computed(() => [
   { colKey: 'color', title: t('addressbooks.colTag'), width: 200 },
-  { colKey: 'op', title: t('common.actions'), width: 130 },
+  ...(canWriteAb.value ? [{ colKey: 'op', title: t('common.actions'), width: 130 }] : []),
 ])
 
 const tagOptions = computed(() => tags.value.map((tag) => ({ label: tag.name, value: tag.name })))
@@ -619,6 +651,7 @@ function ruleTagTheme(rule) {
 const abDialog = ref(false)
 const abForm = reactive({ guid: '', name: '', note: '', rule: 0, personal: false })
 function openAbDialog(book) {
+  if (!isAdmin.value && !(book && book.permission >= 3)) return
   abForm.guid = book?.guid || ''
   abForm.name = book?.name || ''
   abForm.note = book?.note || ''
@@ -672,6 +705,7 @@ const peerForm = reactive({
   hasPassword: false,
 })
 function openPeerDialog(row) {
+  if (!canWriteAb.value) return
   peerForm.editing = !!row
   peerForm.id = row?.id || ''
   peerForm.alias = row?.alias || ''
@@ -725,6 +759,7 @@ async function removePeer(row) {
 const tagDialog = ref(false)
 const tagForm = reactive({ editing: false, name: '', color: DEFAULT_TAG_COLOR })
 function openTagDialog(row) {
+  if (!canWriteAb.value) return
   tagForm.editing = !!row
   tagForm.name = row?.name || ''
   tagForm.color = row?.color ?? DEFAULT_TAG_COLOR
@@ -752,6 +787,76 @@ async function removeTag(row) {
     await loadTags()
   } catch (e) {
     MessagePlugin.error(e.message || t('common.deleteFailed'))
+  }
+}
+
+const memberDialog = ref(false)
+const memberLoading = ref(false)
+const memberError = ref('')
+const members = ref([])
+const memberUsers = ref([])
+const memberForm = reactive({ user_id: '', permission: 1 })
+const memberPermOptions = computed(() => [
+  { label: t('addressbooks.ruleReadonly'), value: 1 },
+  { label: t('addressbooks.ruleReadwrite'), value: 2 },
+  { label: t('addressbooks.ruleFull'), value: 3 },
+])
+const memberUserOptions = computed(() =>
+  memberUsers.value.map((u) => ({ label: `${u.display_name} (${u.username})`, value: u.id })),
+)
+async function loadMembers() {
+  if (!currentGuid.value) return
+  memberLoading.value = true
+  try {
+    const data = await api.abMembers(currentGuid.value)
+    members.value = data.members || []
+    memberUsers.value = data.users || []
+    memberError.value = ''
+  } catch (e) {
+    memberError.value = e.message || t('addressbooks.memberLoadFailed')
+  } finally {
+    memberLoading.value = false
+  }
+}
+async function openMembersDialog() {
+  if (!canManageAb.value) return
+  memberForm.user_id = ''
+  memberForm.permission = 1
+  members.value = []
+  memberUsers.value = []
+  memberDialog.value = true
+  await loadMembers()
+}
+async function addMember() {
+  if (!memberForm.user_id) {
+    MessagePlugin.warning(t('addressbooks.selectUser'))
+    return
+  }
+  try {
+    await api.saveAbMember(currentGuid.value, { user_id: memberForm.user_id, permission: memberForm.permission })
+    MessagePlugin.success(t('common.saved'))
+    memberForm.user_id = ''
+    await loadMembers()
+  } catch (e) {
+    MessagePlugin.error(e.message || t('addressbooks.memberSaveFailed'))
+  }
+}
+async function saveMemberPermission(m) {
+  try {
+    await api.saveAbMember(currentGuid.value, { user_id: m.user_id, permission: m.permission })
+    MessagePlugin.success(t('common.saved'))
+  } catch (e) {
+    MessagePlugin.error(e.message || t('addressbooks.memberSaveFailed'))
+    await loadMembers()
+  }
+}
+async function removeMember(m) {
+  try {
+    await api.removeAbMembers(currentGuid.value, [m.user_id])
+    MessagePlugin.success(t('common.removed'))
+    await loadMembers()
+  } catch (e) {
+    MessagePlugin.error(e.message || t('addressbooks.memberSaveFailed'))
   }
 }
 

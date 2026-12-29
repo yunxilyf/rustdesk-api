@@ -15,7 +15,9 @@ RustDesk 客户端的登录链路：
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
+import http.client
 import ipaddress
 import json
 import logging
@@ -40,6 +42,7 @@ logger = logging.getLogger(__name__)
 
 DISCOVERY_CACHE_SECONDS = 3600
 LOGIN_TTL_SECONDS = 300
+COMPLETED_LOGIN_TTL_SECONDS = 60
 HTTP_TIMEOUT_SECONDS = 8
 HTTP_MAX_BYTES = 1024 * 1024
 JWT_LEEWAY_SECONDS = 60
@@ -81,12 +84,12 @@ def _host_is_loopback(host):
     return host in ("localhost", "127.0.0.1", "::1")
 
 
-def _check_host(host, allow_loopback=False):
-    """拒绝内网、回环、链路本地与保留地址，避免管理员配置的 issuer 变成 SSRF 入口。"""
+def _resolve_safe_ip(host, allow_loopback=False):
+    """解析并返回首个可安全连接的公网地址；后续连接只使用该地址。"""
     if not host:
         raise OidcError("OIDC 地址缺少主机名")
     if allow_loopback and _host_is_loopback(host):
-        return
+        return host
     try:
         infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
     except OSError as exc:
@@ -99,8 +102,14 @@ def _check_host(host, allow_loopback=False):
             ip = ipaddress.ip_address(address)
         except ValueError as exc:
             raise OidcError("OIDC 主机地址非法：{}".format(address)) from exc
-        if not ip.is_global:
-            raise OidcError("OIDC 地址不允许指向内网或保留地址")
+        if ip.is_global:
+            return address
+    raise OidcError("OIDC 地址不允许指向内网或保留地址")
+
+
+def _check_host(host, allow_loopback=False):
+    """拒绝内网、回环、链路本地与保留地址，避免管理员配置的 issuer 变成 SSRF 入口。"""
+    _resolve_safe_ip(host, allow_loopback=allow_loopback)
 
 
 def _validate_url(url, resolve=False):
@@ -138,6 +147,30 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """把 TCP 连接到已校验的 IP，同时仍用原主机名完成 TLS SNI 与证书校验。"""
+
+    def __init__(self, host, port=None, *, pinned_ip, server_hostname, **kwargs):
+        self._pinned_ip = pinned_ip
+        self._server_hostname = server_hostname
+        super().__init__(host, port, **kwargs)
+
+    def connect(self):
+        sock = socket.create_connection((self._pinned_ip, self.port), self.timeout, self.source_address)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self._server_hostname)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    """请求时复用校验阶段解析出的 IP，避免 DNS 重绑定把连接导向内网。"""
+
+    def https_open(self, req):
+        parts = urllib.parse.urlsplit(req.full_url)
+        host = parts.hostname or ""
+        pinned_ip = _resolve_safe_ip(host, allow_loopback=False)
+        factory = functools.partial(_PinnedHTTPSConnection, pinned_ip=pinned_ip, server_hostname=host)
+        return self.do_open(factory, req)
+
+
 def _http_json(url, data=None, headers=None):
     _validate_url(url, resolve=True)
     body = None
@@ -147,7 +180,11 @@ def _http_json(url, data=None, headers=None):
         request_headers["Content-Type"] = "application/x-www-form-urlencoded"
     request = urllib.request.Request(url, data=body, headers=request_headers, method="POST" if body else "GET")
     try:
-        opener = urllib.request.build_opener(_SafeRedirectHandler())
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _SafeRedirectHandler(),
+            _PinnedHTTPSHandler(),
+        )
         with opener.open(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
             content = response.read(HTTP_MAX_BYTES + 1)
             if len(content) > HTTP_MAX_BYTES:
@@ -421,8 +458,11 @@ def user_payload(user):
 
 
 def cleanup_expired():
-    cutoff = timezone.now() - timedelta(seconds=LOGIN_TTL_SECONDS * 2)
-    OidcLogin.objects.filter(created_at__lt=cutoff).delete()
+    now = timezone.now()
+    pending_cutoff = now - timedelta(seconds=LOGIN_TTL_SECONDS * 2)
+    completed_cutoff = now - timedelta(seconds=COMPLETED_LOGIN_TTL_SECONDS * 2)
+    OidcLogin.objects.filter(created_at__lt=pending_cutoff).delete()
+    OidcLogin.objects.filter(completed_at__lt=completed_cutoff).delete()
 
 
 def render_page(title, message, status=200):

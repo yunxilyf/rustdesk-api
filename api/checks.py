@@ -18,4 +18,12 @@ def production_settings_check(app_configs, **kwargs):
         )
     if settings.WEB_SETUP_TOKEN:
         issues.append(Warning("网页初始化密钥已配置，完成初始化后请清除 WEB_SETUP_TOKEN。", id="api.W003"))
+    if not settings.DEBUG and "locmem" in str(getattr(settings, "CACHE_BACKEND", "")):
+        issues.append(
+            Warning(
+                "生产环境正在使用进程内 LocMem 缓存；登录节流、验证码和会话状态无法跨 worker 共享。",
+                id="api.W004",
+                hint="安装 django-redis 并配置 REDIS_URL / CACHE_URL，或设置 CACHE_BACKEND=db。",
+            )
+        )
     return issues

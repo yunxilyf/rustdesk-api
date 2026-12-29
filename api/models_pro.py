@@ -48,6 +48,35 @@ class AddressBook(models.Model):
         return "%s(%s)" % (self.name or self.guid, self.guid)
 
 
+class AddressBookMember(models.Model):
+    """共享地址簿的显式成员授权；owner 与管理员始终拥有完全权限。"""
+
+    PERMISSION_CHOICES = (
+        (1, _("只读")),
+        (2, _("读写联系人")),
+        (3, _("完全控制")),
+    )
+
+    ab = models.ForeignKey(AddressBook, on_delete=models.CASCADE, related_name="members")
+    user = models.ForeignKey(
+        "UserProfile",
+        verbose_name=_("成员"),
+        on_delete=models.CASCADE,
+        related_name="address_book_memberships",
+    )
+    permission = models.SmallIntegerField(_("权限"), choices=PERMISSION_CHOICES, default=1)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = _("地址簿成员")
+        verbose_name_plural = _("地址簿成员列表")
+        unique_together = (("ab", "user"),)
+        ordering = ["id"]
+
+    def __str__(self):
+        return "%s/%s" % (self.ab_id, self.user_id)
+
+
 class AddressBookTag(models.Model):
     ab = models.ForeignKey(AddressBook, on_delete=models.CASCADE, related_name="tags")
     name = models.CharField(_("标签名"), max_length=64)
@@ -75,7 +104,8 @@ class AddressBookPeer(models.Model):
     ab = models.ForeignKey(AddressBook, on_delete=models.CASCADE, related_name="peers")
     rid = models.CharField(_("RustDesk ID"), max_length=64, db_index=True)
     rhash = models.CharField(_("hash"), max_length=128, blank=True, default="")
-    password = models.CharField(_("密码"), max_length=128, blank=True, default="")
+    # 共享地址簿密码以密文存储（enc:v1:...），为密文与旧明文留出足够长度。
+    password = models.CharField(_("密码"), max_length=512, blank=True, default="")
     username = models.CharField(_("用户名"), max_length=64, blank=True, default="")
     hostname = models.CharField(_("主机名"), max_length=128, blank=True, default="")
     platform = models.CharField(_("平台"), max_length=64, blank=True, default="")
@@ -197,6 +227,7 @@ class OidcLogin(models.Model):
     rid = models.CharField(_("RustDesk ID"), max_length=100, blank=True, default="")
     uuid = models.CharField(_("设备 UUID"), max_length=100, blank=True, default="")
     api_domain = models.CharField(_("API 域名"), max_length=255, blank=True, default="")
+    initiator_ip = models.CharField(_("发起端 IP"), max_length=64, blank=True, default="")
     op = models.CharField(_("登录选项"), max_length=64, blank=True, default="")
     code_verifier = models.CharField(_("PKCE 校验值"), max_length=128, blank=True, default="")
     created_at = models.DateTimeField(_("创建时间"), auto_now_add=True)
@@ -264,6 +295,8 @@ class UserOauth(models.Model):
     )
     op = models.CharField(_("登录方式"), max_length=32)
     openid = models.CharField(_("第三方主体"), max_length=191)
+    issuer = models.CharField(_("签发方"), max_length=255, blank=True, default="", db_index=True)
+    oauth_type = models.CharField(_("登录类型"), max_length=16, blank=True, default="", db_index=True)
     created_at = models.DateTimeField(_("创建时间"), auto_now_add=True)
 
     class Meta:
@@ -271,7 +304,10 @@ class UserOauth(models.Model):
         verbose_name_plural = _("第三方账号绑定")
         ordering = ["id"]
         constraints = [
-            models.UniqueConstraint(fields=["op", "openid"], name="uniq_user_oauth_op_openid"),
+            models.UniqueConstraint(
+                fields=["op", "oauth_type", "issuer", "openid"],
+                name="uniq_user_oauth_identity",
+            ),
         ]
         indexes = [models.Index(fields=["user", "op"], name="idx_user_oauth_user_op")]
 

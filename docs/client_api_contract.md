@@ -40,11 +40,12 @@ hbbs / hbbr 是二进制协议和 WebSocket 服务，**不提供 HTTP API**，�
 | POST | `/api/oidc/auth` | `{op,id,uuid,deviceInfo,apiDomain}` | `{code,url}`；`op` 为按钮名称或提供方标识，`code` 为待轮询的 state，`url` 为提供方授权地址（OIDC/Google 含 PKCE）。未配置/未知 op/配置不全/客户端流程关闭时返回 200 + `{error}` |
 | GET | `/api/oidc/auth-query?code&id&uuid` | 无认证 | 未完成或客户端流程关闭时 `{"error":"No authed oidc is found"}`（客户端靠该子串继续轮询）；成功后返回 AuthBody `{access_token,type,user{...info:{}}}`，且只可领取一次 |
 
-设备归属：`POST /api/login` 成功后，若 `id` 对应的设备已上报 `sysinfo`、请求中的 `uuid` 与设备 UUID 一致且该 rid 尚无归属，服务端会自动把设备绑定到登录账号并加入其个人地址簿；已有归属不覆盖，UUID 不匹配或未上报的设备不会自动绑定。
+设备归属：默认由管理员在控制台分配；匿名 `sysinfo` 上报的未归属设备不会仅凭 `POST /api/login` 自动绑定（`AUTO_BIND_ON_LOGIN=1` 可恢复旧行为，但存在被预占风险）。管理员解绑或改派设备时会吊销该设备的所有客户端令牌。
+**已知限制**：旧客户端首次上报 `sysinfo` 不带 Bearer，且 UUID 变化必须经管理员确认，因此匿名请求仍可提前创建未归属设备记录并造成该 RID 的拒绝服务；服务端通过匿名接口限流降低风险，但无法在兼容官方客户端的前提下完全消除，管理员不应仅凭未归属记录分配设备。
 
 匿名入口保护：`/api/sysinfo`（`SYSTEMINFO_RATE_LIMIT`，默认 300/分钟）、`/api/heartbeat`（`HEARTBEAT_RATE_LIMIT`，默认 600/分钟）、`/api/audit*`（`AUDIT_RATE_LIMIT`，默认 300/分钟）和 `/api/oidc/auth*`（`OIDC_MAX_PER_HOUR`，默认 60/小时）按来源 IP 限流。超限统一返回 HTTP 429：`/api/sysinfo` 为纯文本 `TOO_MANY_REQUESTS`，其余为 `{"error":"..."}`；429 不适用上面的 200 错误约定。上限设为 `0` 可关闭对应限流。
 
-**Token 生命周期**：`access_token` 默认 30 天（`TOKEN_TTL_SECONDS`），服务端记在 `expires_at`；过期后访问受保护接口一律 401。旧库中 `expires_at IS NULL` 的 token 会在首次使用时补写有效期（平滑升级），不会永久有效；在线客户端的心跳在剩余不足 24 小时（`HEARTBEAT_TOKEN_REFRESH_SECONDS`）时自动续满，因此正常使用的客户端不会掉登录，只有连续离线超过 30 天才需要重新登录。
+**Token 生命周期**：`access_token` 默认 30 天（`TOKEN_TTL_SECONDS`），服务端记在 `expires_at`；过期或 `expires_at IS NULL` 的 token 一律拒绝，迁移会把旧库中的 NULL 回填为创建时间，不会永久有效；在线客户端的心跳在剩余不足 24 小时（`HEARTBEAT_TOKEN_REFRESH_SECONDS`）时自动续满，因此正常使用的客户端不会掉登录，只有连续离线超过 30 天才需要重新登录。
 
 ## 地址簿（两代协议）
 
@@ -62,7 +63,7 @@ hbbs / hbbr 是二进制协议和 WebSocket 服务，**不提供 HTTP API**，�
 |---|---|---|---|
 | POST | `/api/ab/personal` | Bearer，空 body | `{guid}`；**404 时客户端回退旧版协议** |
 | POST | `/api/ab/settings` | Bearer，空 body | `{max_peer_one_ab:int}`（0=不限；404 表示无共享地址簿） |
-| POST | `/api/ab/shared/profiles?current&pageSize` | Bearer | `{total,data:[{guid,name,owner,note,info,rule}]}`，rule: 1 只读 / 2 读写 / 3 完全控制；包含 `rule>0` 的共享簿 + **本人拥有的非个人簿**（本人 rule 最低下发 2，便于客户端写入） |
+| POST | `/api/ab/shared/profiles?current&pageSize` | Bearer | `{total,data:[{guid,name,owner,note,info,rule}]}`，rule: 1 只读 / 2 读写 / 3 完全控制；只返回**本人拥有的**或**被显式授权成员**且 `rule>0` 的共享簿；本人/管理员 rule 最低下发 2，便于客户端写入 |
 | POST | `/api/ab/peers?current&pageSize&ab=<guid>` | Bearer | `{total,data:[Peer]}` |
 | POST | `/api/ab/tags/<guid>` | Bearer | **顶层数组** `[{name,color:int}]`（color 必须是 int） |
 | POST | `/api/ab/peer/add/<guid>` | 单个 Peer 对象 | 200 空正文 |
@@ -84,7 +85,7 @@ Peer 字段：`id,hash,password,username,hostname,platform,alias,tags[],note,log
 
 | 方法 | 路径 | 成功响应 |
 |---|---|---|
-| GET | `/api/users?current&pageSize&accessible&status=1` | `{total,data:[User]}` |
+| GET | `/api/users?current&pageSize&accessible&status=1` | `{total,data:[User]}`；普通用户仅能看到自己及可访问的共享地址簿属主，且 `email/note/verifier` 为空、`is_admin=false`；管理员看到完整字段 |
 | GET | `/api/peers?current&pageSize&accessible&status=1` | `{total,data:[PeerPayload]}`，组页面读 `info.{username,device_name,os}` |
 | GET | `/api/device-group/accessible?current&pageSize` | `{total,data:[{name}]}` |
 
@@ -92,7 +93,7 @@ Peer 字段：`id,hash,password,username,hostname,platform,alias,tags[],note,log
 
 | 方法 | 路径 | 请求 | 成功响应 |
 |---|---|---|---|
-| POST | `/api/sysinfo` | `id,uuid,version,cpu,memory,os,hostname,username` 及 `preset-*` 可选字段 | 纯文本 `SYSINFO_UPDATED`；标识无效时返回 `ID_NOT_FOUND`。更换已登记设备的 UUID 需要管理员开启重新登记窗口，窗口内上报的新 UUID 只记为待确认，管理员在后台确认后才生效 |
+| POST | `/api/sysinfo` | `id,uuid,version,cpu,memory,os,hostname,username` 及 `preset-*` 可选字段 | 纯文本 `SYSINFO_UPDATED`；标识无效时返回 `ID_NOT_FOUND`。`preset-*` 默认只读（`SYSINFO_ALLOW_PRESETS=1` 才处理，且设备必须已归属并匹配 UUID）。更换已登记设备的 UUID 需要管理员开启重新登记窗口，窗口内上报的新 UUID 只记为待确认，管理员在后台确认后才生效 |
 | POST | `/api/sysinfo_ver` | 空 body | 任意文本（不透明版本号，与本地不同则重传 sysinfo） |
 | POST | `/api/heartbeat` | `{id,uuid,ver:i64,conns?:[i32],modified_at:i64}` | JSON map，可选 `sysinfo`（仅键存在就重传，禁止乱给）/`disconnect:[i32]`/`strategy{config_options,extra}`/`modified_at` |
 
@@ -131,7 +132,7 @@ Peer 字段：`id,hash,password,username,hostname,platform,alias,tags[],note,log
 
 ## 本仓库实现状态
 
-- 控制台与客户端共享设备归属和地址簿规则。共享规则 1 允许客户端读取，规则 2 和 3 允许客户端修改联系人和标签。
-- 未实现（需要额外数据模型/管理界面，客户端会静默降级）：`strategy` 策略下发（`/api/heartbeat` 响应中的可选字段）、`switch-grant` 的设备签名校验、共享地址簿的细粒度授权（当前按 `rule>0` 对全体用户共享 + 属主可见自己的簿）。
+- 控制台与客户端共享设备归属和地址簿规则。共享地址簿只对所有者、管理员和被显式添加的成员可见；成员权限 1 只读、2 可修改联系人和标签、3 可重命名/删除地址簿和管理成员，实际权限不会超过地址簿 `rule`。
+- 未实现（需要额外数据模型/管理界面，客户端会静默降级）：`strategy` 策略下发（`/api/heartbeat` 响应中的可选字段）、`switch-grant` 的设备签名校验。
 - OIDC 登录已实现（授权码 + PKCE），浏览器回调地址为 `/api/oidc/callback`，配置见 `docs/oidc.md`。
 - 回归测试由维护者本地保留（逐条模拟客户端请求），不随仓库分发。

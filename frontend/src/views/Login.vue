@@ -64,6 +64,10 @@
           class="login-web-tip"
           :message="t('login.webTip')"
         />
+        <div v-if="statusError" class="login-status-error">
+          <t-alert theme="warning" :message="t('login.statusError')" />
+          <t-button variant="text" size="small" @click="loadSetupStatus">{{ t('common.retry') }}</t-button>
+        </div>
         <t-alert v-if="formError" theme="error" class="login-form-error" :message="formError" />
         <t-form
           v-if="!setupPending"
@@ -92,6 +96,9 @@
             >
               <template #prefix-icon><t-icon name="user" /></template>
             </t-input>
+            <div v-if="setupMode || registerMode" id="login-username-hint" class="field-hint">
+              {{ t('login.usernameRule') }}
+            </div>
             <div v-if="errors.username" id="login-username-error" class="field-error" role="alert">
               {{ errors.username }}
             </div>
@@ -115,7 +122,9 @@
             >
               <template #prefix-icon><t-icon name="lock-on" /></template>
             </t-input>
-            <div v-if="setupMode || registerMode" class="field-hint">{{ t('login.passwordRule') }}</div>
+            <div v-if="setupMode || registerMode" id="login-password-hint" class="field-hint">
+              {{ t('login.passwordRule') }}
+            </div>
             <div v-if="errors.password" id="login-password-error" class="field-error" role="alert">
               {{ errors.password }}
             </div>
@@ -171,6 +180,16 @@
             {{ submitText }}
           </t-button>
         </t-form>
+        <t-button
+          v-if="!setupMode && !setupPending && !registerMode && allowRegistration"
+          variant="outline"
+          size="large"
+          block
+          class="login-register-btn"
+          @click="switchMode(true)"
+        >
+          {{ t('login.createAccount') }}
+        </t-button>
         <div v-if="!setupMode && !setupPending && !registerMode && providers.length" class="login-oauth">
           <div class="login-or"><span>{{ t('login.orOauth') }}</span></div>
           <a
@@ -186,14 +205,11 @@
             </span>
           </a>
         </div>
-        <div v-if="!setupMode" class="login-switch">
-          <button v-if="!registerMode && allowRegistration" type="button" class="login-link" @click="switchMode(true)">
-            {{ t('login.goRegister') }}
-          </button>
-          <button v-else-if="registerMode" type="button" class="login-link" @click="switchMode(false)">
+        <div v-if="!setupMode && (registerMode || fromWebClient)" class="login-switch">
+          <button v-if="registerMode" type="button" class="login-link" @click="switchMode(false)">
             {{ t('login.goLogin') }}
           </button>
-          <span v-if="fromWebClient && !registerMode && allowRegistration" class="login-switch-sep">·</span>
+          <span v-if="fromWebClient && registerMode" class="login-switch-sep">·</span>
           <button v-if="fromWebClient && !registerMode" type="button" class="login-link" @click="goConsoleLogin">
             {{ t('login.onlyConsole') }}
           </button>
@@ -224,6 +240,7 @@ const setupMode = ref(false)
 const setupPending = ref(false)
 const registerMode = ref(false)
 const allowRegistration = ref(false)
+const statusError = ref(false)
 const providers = ref([])
 const fromWebClient = ref(new URLSearchParams(window.location.search).get('next') === '/web/')
 const fieldIds = {
@@ -232,6 +249,10 @@ const fieldIds = {
   confirm: 'login-confirm',
   setupToken: 'login-setup-token',
 }
+const hintIds = {
+  username: 'login-username-hint',
+  password: 'login-password-hint',
+}
 
 function syncFieldAttrs() {
   for (const [key, id] of Object.entries(fieldIds)) {
@@ -239,7 +260,10 @@ function syncFieldAttrs() {
     if (!input) continue
     input.id = id
     input.setAttribute('aria-invalid', errors[key] ? 'true' : 'false')
-    if (errors[key]) input.setAttribute('aria-describedby', `${id}-error`)
+    const describedBy = []
+    if (errors[key]) describedBy.push(`${id}-error`)
+    else if ((setupMode.value || registerMode.value) && hintIds[key]) describedBy.push(hintIds[key])
+    if (describedBy.length) input.setAttribute('aria-describedby', describedBy.join(' '))
     else input.removeAttribute('aria-describedby')
   }
 }
@@ -253,6 +277,10 @@ async function clearError(key) {
 
 function setErrors(next) {
   for (const key of Object.keys(errors)) errors[key] = next[key] || ''
+}
+
+function focusField(key) {
+  document.querySelector(`input[name="${fieldIds[key]}"]`)?.focus()
 }
 
 const currentLangLabel = computed(() => LOCALES.find((item) => item.value === i18nState.locale)?.label || '简体中文')
@@ -348,13 +376,33 @@ function goNext() {
   )
 }
 
+async function loadSetupStatus() {
+  try {
+    const data = await api.setupStatus()
+    setupMode.value = !!data.web_setup_enabled
+    setupPending.value = !!data.needs_setup && !setupMode.value
+    allowRegistration.value = !data.needs_setup && !!data.allow_registration
+    statusError.value = false
+  } catch (e) {
+    statusError.value = true
+    allowRegistration.value = false
+  }
+  await nextTick()
+  syncFieldAttrs()
+}
+
 async function submit() {
   const next = {}
-  if (!form.username.trim()) next.username = t('login.errorUsernameRequired')
+  const username = form.username.trim()
+  if (!username) next.username = t('login.errorUsernameRequired')
+  else if ((setupMode.value || registerMode.value) && (username.length < 3 || username.length > 50)) {
+    next.username = t('login.errorUsernameLength')
+  }
   if (!form.password) next.password = t('login.errorPasswordRequired')
   if (setupMode.value && !form.setupToken.trim()) next.setupToken = t('login.errorSetupTokenRequired')
-  if ((setupMode.value || registerMode.value) && form.password && form.password.length < 8) {
-    next.password = t('login.warnPasswordLen')
+  if ((setupMode.value || registerMode.value) && form.password && !next.password) {
+    if (form.password.length < 8) next.password = t('login.warnPasswordLen')
+    else if (/^\d+$/.test(form.password)) next.password = t('login.warnPasswordNumeric')
   }
   if ((setupMode.value || registerMode.value) && !form.confirm) {
     next.confirm = t('login.errorConfirmRequired')
@@ -367,7 +415,7 @@ async function submit() {
   syncFieldAttrs()
   const firstInvalid = Object.keys(fieldIds).find((key) => next[key])
   if (firstInvalid) {
-    document.querySelector(`input[name="${fieldIds[firstInvalid]}"]`)?.focus()
+    focusField(firstInvalid)
     return
   }
   loading.value = true
@@ -384,9 +432,10 @@ async function submit() {
       return
     }
     if (registerMode.value) {
-      await api.register({ username: form.username.trim(), password: form.password })
+      const data = await api.register({ username, password: form.password })
+      setUser(data.user)
       MessagePlugin.success(t('login.registerSuccess'))
-      switchMode(false)
+      goNext()
       return
     }
     const data = await api.login(form.username.trim(), form.password)
@@ -394,22 +443,24 @@ async function submit() {
     MessagePlugin.success(t('login.loginSuccess'))
     goNext()
   } catch (e) {
-    formError.value = e.message || t('common.operationFailed')
-    MessagePlugin.error(formError.value)
+    const field = e.field && Object.hasOwn(errors, e.field) ? e.field : ''
+    if (field) {
+      setErrors({ [field]: e.message || t('common.operationFailed') })
+      formError.value = ''
+      await nextTick()
+      syncFieldAttrs()
+      focusField(field)
+    } else {
+      formError.value = e.message || t('common.operationFailed')
+      MessagePlugin.error(formError.value)
+    }
   } finally {
     loading.value = false
   }
 }
 
 onMounted(async () => {
-  try {
-    const data = await api.setupStatus()
-    setupMode.value = !!data.web_setup_enabled
-    setupPending.value = !!data.needs_setup && !setupMode.value
-    allowRegistration.value = !data.needs_setup && !!data.allow_registration
-  } catch (e) {
-    /* 忽略：按登录处理 */
-  }
+  await loadSetupStatus()
   try {
     const data = await api.loginOptions()
     providers.value = data.providers || []

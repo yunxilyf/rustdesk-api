@@ -37,11 +37,7 @@
           <span v-else class="muted">-</span>
         </template>
         <template #flow="{ row }">
-          <div class="flow-cell">
-            <CopyableId :value="row.from_id" dim />
-            <span class="flow-arrow"><t-icon name="arrow-right" size="13px" /></span>
-            <CopyableId :value="row.rid" />
-          </div>
+          <ConnectionFlow :row="row" />
         </template>
         <template #conn_start="{ row }">
           <span class="num text-secondary">{{ row.conn_start || '-' }}</span>
@@ -73,17 +69,7 @@
       </div>
       <div v-else-if="rows.length" class="mobile-card-list">
         <div v-for="row in rows" :key="row.id" class="mobile-data-card">
-          <div class="flow-cell mobile-flow">
-            <span class="mobile-flow-part">
-              <span class="mobile-flow-label">{{ t('connLogs.fromLabel') }}</span>
-              <CopyableId :value="row.from_id" dim />
-            </span>
-            <span class="flow-arrow"><t-icon name="arrow-right" size="13px" /></span>
-            <span class="mobile-flow-part">
-              <span class="mobile-flow-label">{{ t('connLogs.toLabel') }}</span>
-              <CopyableId :value="row.rid" />
-            </span>
-          </div>
+          <ConnectionFlow :row="row" mobile />
           <div class="mobile-card-meta">
             <span class="num">{{ row.conn_start || '-' }}</span>
             <StatusDot v-if="!row.conn_end" status="active" :label="t('common.inProgress')" />
@@ -121,7 +107,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { MessagePlugin } from 'tdesign-vue-next'
 import { api } from '../api'
 import { t } from '../i18n'
-import CopyableId from '../components/CopyableId.vue'
+import ConnectionFlow from '../components/ConnectionFlow.vue'
 import StatusDot from '../components/StatusDot.vue'
 import InlineError from '../components/InlineError.vue'
 import TableEmpty from '../components/TableEmpty.vue'

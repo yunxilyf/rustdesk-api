@@ -50,7 +50,7 @@ rustdesk-api-server.exe
 
   - 如果 hbbs/hbbr 就在本机，写本机局域网 IP（不要写 `127.0.0.1`，否则其他电脑的浏览器连不到）；**不要**把 `ID_SERVER` 写成 `IP:21118`（会被自动 `+2` 拼成 `21120`），若使用非标准 WS 端口请写显式地址，例如 `ws://192.168.1.20:21118/ws/id`。
 - 客户端里把「API 服务器」填成 `http://<这台机器的IP>:21114`
-- 首次启动会自动创建 `data/` 目录（数据库、录像、日志）并生成 `data/secret_key`，无需任何配置。
+- 首次启动会自动创建 `data/` 目录（数据库、录像、日志）与 `secrets/` 目录（密钥），并生成 `secrets/secret_key`、`secrets/encryption_key`，无需任何配置。
 
 ## 可选配置
 
@@ -61,14 +61,18 @@ rustdesk-api-server.exe
 | `PORT` | 监听端口 | `21114` |
 | `DATA_DIR` | 数据目录 | 可执行文件旁的 `data/` |
 | `ALLOWED_HOSTS` | 允许的域名/IP，逗号分隔 | 自动使用本机、探测到的局域网 IP 和主机名（不含 `*`） |
-| `SECRET_KEY` | 密钥，不填则自动生成并保存到 `data/secret_key` | 自动生成 |
+| `SECRET_KEY` | Django 主密钥，不填则自动生成并保存到 `secrets/secret_key` | 自动生成 |
+| `SECRETS_DIR` | 保存 `secret_key`、`encryption_key` 的目录；放在 `DATA_DIR` 之外 | 程序目录旁的 `secrets/` |
 | `ALLOW_REGISTRATION` | 是否允许自助注册 | `0` |
 | `TOKEN_TTL_SECONDS` | 客户端令牌有效期（滑动） | 30 天 |
 | `HTTPS` / `BEHIND_PROXY` | 放在 HTTPS 反向代理后时设为 `1` | `0` |
 | `TRUSTED_PROXY_COUNT` | 多层代理（如 CDN + nginx）时的可信代理跳数 | 自动推导 |
 | `TRUSTED_PROXY_CIDRS` | 可信代理网段，逗号分隔；仅这些来源的 `X-Forwarded-For` 会被采用 | 仅回环与私网 |
-| `SECRET_ENCRYPTION_KEY` | 第三方登录密钥的静态加密主密钥；不填则由 `SECRET_KEY` 派生 | 留空 |
-| `OIDC_CLIENT_FLOW` | 设为 `1` 才启用客户端轮询式第三方登录；控制台网页登录不受此开关影响 | `0` |
+| `SECRET_ENCRYPTION_KEY` | 数据库敏感字段的加密主密钥；不填则由 `SECRET_KEY` 派生（独立包会自动生成并保存到 `secrets/encryption_key`） | 自动生成 |
+| `SECRET_ENCRYPTION_OLD_KEYS` | 轮换期间临时保留的旧加密主密钥，逗号分隔；迁移完成后移除 | 留空 |
+| `OIDC_CLIENT_FLOW` | 设为 `1` 才启用客户端轮询式第三方登录（发起、回调和轮询须同来源 IP）；控制台网页登录不受此开关影响 | `0` |
+| `AUTO_BIND_ON_LOGIN` | 登录时自动绑定未归属设备；默认关闭，建议管理员在控制台分配 | `0` |
+| `SYSINFO_ALLOW_PRESETS` | 是否处理匿名 sysinfo 的 `preset-*` 字段；开启时还要求设备已归属并匹配 UUID | `0` |
 | `SYSTEMINFO_RATE_LIMIT` / `HEARTBEAT_RATE_LIMIT` / `AUDIT_RATE_LIMIT` | 匿名接口每 IP 每分钟上限，`0` 关闭 | `300` / `600` / `300` |
 | `ID_SERVER` | 网页远控信令服务器（IP 填裸 IP 或 `:21116`，不要填 `:21118`；或填显式 `ws(s)://...`） | 当前访问 IP/域名 |
 | `RELAY_SERVER` | 网页远控中继服务器（同机同域一般留空；IP 填裸 IP 或 `:21117`） | 留空 |
@@ -86,13 +90,13 @@ PORT=8080 ./rustdesk-api-server
 
 - 首次初始化控制台需要终端打印的「初始化密钥」；密钥保存在 `data/setup_token`（权限 0600），初始化完成后程序会自动删除该文件。
 - 程序默认监听 `0.0.0.0` 以便局域网客户端连接；如果要暴露到公网，请放在 HTTPS 反向代理之后，并设置 `HTTPS=1`、`BEHIND_PROXY=1`，把 `ALLOWED_HOSTS` 限制为实际域名。
-- `data/` 目录包含数据库、日志与 `secret_key`，请限制目录权限并做好备份。
+- `data/` 目录包含数据库与日志；`secrets/` 目录包含 `secret_key` 与 `encryption_key`，请分别限制目录权限。不要将两个目录打包到同一份可下载备份中。
 - 默认使用 SQLite，适合单机 / 小团队；多实例部署请改用 PostgreSQL（见 `docs/deployment.md`）。
 
 ## 备份与升级
 
-- 备份：停止程序后复制整个 `data/` 目录即可。
-- 升级：下载新版本可执行文件覆盖旧的，`data/` 保持不变；启动时会自动执行数据库迁移。
+- 备份：停止程序后复制整个 `data/` 目录；另外将 `secrets/`（或 `SECRET_KEY`、`SECRET_ENCRYPTION_KEY` 环境变量）单独加密备份。只用 `data/` 恢复时仍可启动，但 OAuth/OIDC 已保存密钥与 OIDC 令牌需要重新录入/登录。
+- 升级：下载新版本可执行文件覆盖旧的，保留 `data/` 与 `secrets/`；启动时会自动执行数据库迁移。
 
 ## 说明
 

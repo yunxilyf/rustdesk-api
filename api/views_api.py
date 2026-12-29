@@ -1,6 +1,7 @@
 """RustDesk 客户端核心接口：登录、旧版地址簿、sysinfo、心跳与审计。
 
-登录状态使用 ``RustDeskToken.access_token``（Bearer），不使用 Cookie / Session。
+登录状态使用 ``RustDeskToken.token_hash``（Bearer 明文只返回给客户端，不在数据库中保存），
+不使用 Cookie / Session。
 """
 
 import datetime
@@ -10,7 +11,6 @@ import uuid as uuidlib
 
 from django.conf import settings
 from django.contrib import auth
-from django.db.models import Q
 from django.http import HttpResponse, JsonResponse
 from django.utils import timezone
 from django.utils.translation import gettext as _
@@ -25,12 +25,13 @@ from api.models import (
     DeviceGroupPeer,
     FileLog,
     RustDesDevice,
+    RustDeskPeer,
     RustDeskToken,
     UserProfile,
 )
 from api.tag_colors import normalize_color
 
-from . import client_auth, throttle, views_pro, webclient
+from . import client_auth, secret_store, throttle, views_pro, webclient
 
 
 def _rate_limited(scope, request, setting_name, default, window=60):
@@ -86,12 +87,14 @@ def login(request):
     user.rtype = login_type
     user.deviceInfo = json.dumps(device_info)
     user.save(update_fields=["rid", "uuid", "autoLogin", "rtype", "deviceInfo"])
-    # 客户端登录不会单独发送“认领设备”请求；已上报且 UUID 匹配的未归属设备在此自动绑定。
-    views_pro.bind_device(user, rid, uuid=uuid)
+    # 匿名 sysinfo 可以伪造 rid+uuid，自动认领会让攻击者预登记设备后把账号锁死。
+    # 默认改为管理员在控制台分配；显式开启 AUTO_BIND_ON_LOGIN 时才保留旧行为。
+    if getattr(settings, "AUTO_BIND_ON_LOGIN", False):
+        views_pro.bind_device(user, rid, uuid=uuid)
 
     token = client_auth.issue_token(user, rid, uuid)
 
-    result["access_token"] = token.access_token
+    result["access_token"] = token.plain_token
     result["type"] = "access_token"
     result["user"] = views_pro._user_json(user)
     return JsonResponse(result)
@@ -104,7 +107,7 @@ def logout(request):
     token, _user = authenticate_client(request, renew=False)
     if token is None:
         return views_pro._unauthorized()
-    RustDeskToken.objects.filter(pk=token.pk, access_token=token.access_token).delete()
+    RustDeskToken.objects.filter(pk=token.pk, token_hash=token.token_hash).delete()
     resp = JsonResponse({"code": 1})
     # 若在网页远控内退出的是当前浏览器会话的 Web 令牌，同步退出控制台 Session，
     # 避免刷新 /web/ 后重新复用控制台会话自动登回。
@@ -126,7 +129,7 @@ def currentUser(request):
         result["error"] = _("未登录或登录已过期")
         return JsonResponse(result, status=401)
 
-    result["access_token"] = token.access_token
+    result["access_token"] = token.plain_token
     result["type"] = "access_token"
     result.update(views_pro._user_json(user))
     return JsonResponse(result)
@@ -251,15 +254,21 @@ def sysinfo(request):
         return HttpResponse("ID_NOT_FOUND", content_type="text/plain")
 
     device = RustDesDevice.objects.filter(rid=rid).order_by("-update_time", "-id").first()
+    token, auth_user = authenticate_client(request)
+    token_matches = (
+        auth_user is not None
+        and token is not None
+        and token.uuid != client_auth.WEB_TOKEN_UUID
+        and token.rid == rid
+        and token.uuid == uuid
+    )
     has_identity = device is not None and bool(device.uuid)
-    assigned = views_pro.device_is_assigned(rid)
     uuid_changed = bool(has_identity and device.uuid != uuid)
     reregister_open = bool(
         uuid_changed and device.reregister_until is not None and device.reregister_until >= timezone.now()
     )
     if uuid_changed:
-        token, user = authenticate_client(request)
-        authorized = user is not None and views_pro.can_manage_device(user, rid, token)
+        authorized = auth_user is not None and views_pro.can_manage_device(auth_user, rid, token)
         if not authorized:
             if reregister_open:
                 # 窗口内只记录待确认的新身份，由管理员在后台确认后才生效。
@@ -267,9 +276,12 @@ def sysinfo(request):
                     pk=device.pk, uuid=device.uuid, reregister_until__gte=timezone.now()
                 ).update(pending_uuid=uuid, pending_at=timezone.now())
             return HttpResponse("ID_NOT_FOUND", content_type="text/plain")
-    elif not has_identity and assigned:
-        token, user = authenticate_client(request)
-        if user is None or not views_pro.can_manage_device(user, rid, token):
+    elif device is None:
+        # 新客户端允许匿名上报，但只创建未归属设备；登录不会自动认领（见 login），
+        # 必须由管理员在控制台显式分配，避免匿名请求抢占设备归属。
+        pass
+    elif not has_identity:
+        if not (token_matches or (auth_user is not None and views_pro.can_manage_device(auth_user, rid, token))):
             return HttpResponse("ID_NOT_FOUND", content_type="text/plain")
     fields = {
         "rid": rid,
@@ -301,6 +313,8 @@ def _apply_presets(rid, uuid, postdata):
     1.5.x 客户端实际发送的键：preset-address-book-name/tag/alias/password/note、
     preset-device-name、preset-device-username、preset-note。
     """
+    if not getattr(settings, "SYSINFO_ALLOW_PRESETS", False):
+        return
     device_fields = {}
     if postdata.get("preset-device-name"):
         device_fields["hostname"] = str(postdata["preset-device-name"])[:100]
@@ -311,8 +325,13 @@ def _apply_presets(rid, uuid, postdata):
         if dev is not None:
             RustDesDevice.objects.filter(pk=dev.pk).update(**device_fields)
 
-    user = UserProfile.objects.filter(Q(rid=rid) & Q(uuid=uuid)).first()
+    # 设备归属以 RustDeskPeer.uid 为准；同一 rid 可能曾被多个账号登录过，
+    # 不能按 UserProfile 的主键猜人，否则改派后会落到旧账号。
+    owner_uid = RustDeskPeer.objects.filter(rid=rid).values_list("uid", flat=True).first()
+    user = UserProfile.objects.filter(pk=owner_uid).first() if owner_uid else None
     if user is None:
+        return
+    if not views_pro.owned_device_ids(user).filter(rid=rid).exists():
         return
 
     ab_name = str(postdata.get("preset-address-book-name", "")).strip()[:64]
@@ -340,7 +359,7 @@ def _apply_presets(rid, uuid, postdata):
             if ab_obj.is_personal:
                 peer.rhash = password
             else:
-                peer.password = password[:128]
+                peer.password = secret_store.encrypt_secret(password[:128])
         note = str(postdata.get("preset-address-book-note", "") or postdata.get("preset-note", "")).strip()
         if note:
             peer.note = note[:200]
@@ -396,9 +415,15 @@ def heartbeat(request):
         # 设备心跳不带 Authorization，但设备身份已由 rid+uuid 确认：
         # 临近过期时顺手续期，避免客户端长期在线却因没调用其它接口而过期。
         renew_before = now + datetime.timedelta(seconds=settings.HEARTBEAT_TOKEN_REFRESH_SECONDS)
-        RustDeskToken.objects.filter(rid=rid, uuid=uuid, expires_at__gt=now, expires_at__lt=renew_before).update(
-            expires_at=now + datetime.timedelta(seconds=settings.TOKEN_TTL_SECONDS)
-        )
+        owner_uid = RustDeskPeer.objects.filter(rid=rid).values_list("uid", flat=True).first()
+        if owner_uid:
+            RustDeskToken.objects.filter(
+                uid=owner_uid,
+                rid=rid,
+                uuid=uuid,
+                expires_at__gt=now,
+                expires_at__lt=renew_before,
+            ).update(expires_at=now + datetime.timedelta(seconds=settings.TOKEN_TTL_SECONDS))
 
     authenticate_client(request)
     return JsonResponse({"data": _("在线")})

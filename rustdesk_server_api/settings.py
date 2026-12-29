@@ -22,9 +22,10 @@ if DATA_DIR != BASE_DIR:
 DEBUG = env_bool("DEBUG", False)
 
 SECRET_KEY = env_str("SECRET_KEY")
-# 可选：第三方登录密钥的静态加密主密钥。未设置时由 SECRET_KEY 派生；
-# 更换主密钥会导致既有密文无法解密，需要重新录入 OAuth/OIDC 客户端密钥。
+# 可选：第三方登录密钥与长期令牌哈希的静态加密主密钥。未设置时由 SECRET_KEY 派生；
+# 更换主密钥前先把旧密钥加入 SECRET_ENCRYPTION_OLD_KEYS，再用 rotate_secrets 重新加密。
 SECRET_ENCRYPTION_KEY = env_str("SECRET_ENCRYPTION_KEY", "")
+SECRET_ENCRYPTION_OLD_KEYS = env_list("SECRET_ENCRYPTION_OLD_KEYS", ())
 if DEBUG and not SECRET_KEY:
     SECRET_KEY = get_random_secret_key()
 elif not DEBUG and not is_valid_secret_key(SECRET_KEY):
@@ -33,6 +34,14 @@ elif not DEBUG and not is_valid_secret_key(SECRET_KEY):
         "生成方法：python -c \"import secrets; print('SECRET_KEY=' + secrets.token_urlsafe(50))\""
         "，写入项目根目录的 .env 后重启服务。详见 docs/deployment.md 的「环境变量」一节。"
     )
+if SECRET_ENCRYPTION_KEY and not is_valid_secret_key(SECRET_ENCRYPTION_KEY):
+    raise ImproperlyConfigured(
+        "SECRET_ENCRYPTION_KEY 必须是至少 50 位、字符种类不少于 10 种的独立随机密钥，"
+        "且不能使用旧版默认值。生成方法：python -c \"import secrets; print(secrets.token_urlsafe(50))\""
+    )
+for _old_encryption_key in SECRET_ENCRYPTION_OLD_KEYS:
+    if not is_valid_secret_key(_old_encryption_key):
+        raise ImproperlyConfigured("SECRET_ENCRYPTION_OLD_KEYS 中存在长度不足或强度不够的旧主密钥。")
 
 DEFAULT_AUTO_FIELD = "django.db.models.AutoField"
 # 远程部署填写实际访问域名或 IP。
@@ -88,10 +97,16 @@ OIDC_BUTTON_LABEL = env_str("OIDC_BUTTON_LABEL", "OIDC")
 OIDC_USERNAME_CLAIM = env_str("OIDC_USERNAME_CLAIM", "preferred_username")
 OIDC_AUTO_CREATE = env_bool("OIDC_AUTO_CREATE", True)
 OIDC_MAX_PER_HOUR = env_int("OIDC_MAX_PER_HOUR", 60)
-OIDC_ALLOW_EMAIL_LINK = env_bool("OIDC_ALLOW_EMAIL_LINK", False)
+# 本地邮箱没有验证机制，禁止按邮箱自动关联已有本地账号。
+OIDC_ALLOW_EMAIL_LINK = False
 # 官方客户端轮询把 state 当作取令牌凭据，无法确认轮询方与完成登录的浏览器一致；
-# 默认关闭客户端流程，只保留带 HttpOnly cookie 绑定的控制台登录。
+# 默认关闭；显式开启时，发起、回调和轮询还必须在同一来源 IP。
 OIDC_CLIENT_FLOW = env_bool("OIDC_CLIENT_FLOW", False)
+# 客户端登录不再默认把未归属设备绑定到账号（匿名 sysinfo 可被伪造预占）。
+# 需要旧行为时显式设置 AUTO_BIND_ON_LOGIN=1，并自行承担设备被预占的风险。
+AUTO_BIND_ON_LOGIN = env_bool("AUTO_BIND_ON_LOGIN", False)
+# 匿名 sysinfo 的 preset-* 字段默认只读：不再改名、建共享地址簿或分组。
+SYSINFO_ALLOW_PRESETS = env_bool("SYSINFO_ALLOW_PRESETS", False)
 SETUP_MAX_PER_HOUR = env_int("SETUP_MAX_PER_HOUR", 10)
 # 「设备在线」判定窗口：必须大于 HEARTBEAT_DEVICE_TOUCH_SECONDS，
 # 否则两次写库之间设备会被误判成离线（客户端心跳 15 秒一次，但时间戳不是每次都写）。
@@ -176,6 +191,7 @@ MIDDLEWARE = [
     # 客户端 API 在 api/urls.py 里单独 csrf_exempt；控制台/Admin 走 Session，必须校验 CSRF
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "api.security_middleware.AdminLoginThrottleMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "api.security_headers.SecurityHeadersMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
@@ -260,7 +276,6 @@ if CACHE_URL.startswith(("redis://", "rediss://", "unix://")):
                 "TIMEOUT": 300,
                 "OPTIONS": {
                     "CLIENT_CLASS": "django_redis.client.DefaultClient",
-                    "IGNORE_EXCEPTIONS": True,
                     "SOCKET_CONNECT_TIMEOUT": 3,
                     "SOCKET_TIMEOUT": 3,
                 },
@@ -276,7 +291,15 @@ if CACHE_URL.startswith(("redis://", "rediss://", "unix://")):
         }
         CACHE_BACKEND = "locmem (未安装 django-redis)"
 else:
-    if env_str("CACHE_BACKEND", "").strip().lower() in ("db", "database"):
+    if env_str("CACHE_BACKEND", "db").strip().lower() in ("locmem", "local", "memory"):
+        CACHES = {
+            "default": {
+                "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+                "LOCATION": "rustdesk-locmem",
+            }
+        }
+        CACHE_BACKEND = "locmem"
+    else:
         # 数据库缓存：多 worker 共享计数，无需额外依赖；适合没有 Redis 的单机部署。
         CACHES = {
             "default": {
@@ -287,14 +310,6 @@ else:
             }
         }
         CACHE_BACKEND = "db"
-    else:
-        CACHES = {
-            "default": {
-                "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
-                "LOCATION": "rustdesk-locmem",
-            }
-        }
-        CACHE_BACKEND = "locmem"
 
 # 健康检查详情（版本/DB/缓存）默认只对本机开放；远端监控可带此 token 读取。
 HEALTH_TOKEN = env_str("HEALTH_TOKEN", "")

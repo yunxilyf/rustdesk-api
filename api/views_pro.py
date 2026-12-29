@@ -20,16 +20,17 @@ from urllib.parse import urlsplit
 
 from django.conf import settings
 from django.contrib.auth import login as auth_login
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.http import HttpResponse, HttpResponseRedirect, JsonResponse
 from django.utils import timezone
 from django.utils.translation import gettext as _
 
-from . import oauth, oidc, secret_store, throttle
+from . import client_auth, oauth, oidc, secret_store, throttle
 from .client_auth import authenticate_client as _auth
 from .models import (
     AddressBook,
+    AddressBookMember,
     AddressBookPeer,
     AddressBookTag,
     ConnLog,
@@ -141,6 +142,20 @@ def _user_json(user):
     }
 
 
+def _user_summary_json(user):
+    """非管理员查看其他账号时只保留设备分组所需的公开字段。"""
+    return {
+        "name": user.username,
+        "display_name": user.display_name or user.username,
+        "avatar": user.avatar or "",
+        "email": "",
+        "note": "",
+        "verifier": "",
+        "status": 1 if user.status is None else int(user.status),
+        "is_admin": False,
+    }
+
+
 def _page_params(request):
     def _int(name, default):
         try:
@@ -181,18 +196,32 @@ def _personal_ab(user):
     return ab
 
 
+def _effective_permission(user, ab):
+    """返回用户对地址簿的有效权限：0 无权限，1 只读，2 读写联系人，3 完全控制。"""
+    if user.is_admin or ab.owner_id == user.id:
+        return 3
+    if ab.rule <= 0:
+        return 0
+    member = AddressBookMember.objects.filter(ab=ab, user=user).values_list("permission", flat=True).first()
+    if member is None:
+        return 0
+    return max(0, min(3, int(member), int(ab.rule)))
+
+
 def _accessible_abs(user):
-    return AddressBook.objects.filter(Q(owner=user) | Q(rule__gt=0))
+    if user.is_admin:
+        return AddressBook.objects.all()
+    return AddressBook.objects.filter(Q(owner=user) | Q(members__user=user, rule__gt=0)).distinct()
 
 
-def _get_ab(user, guid, *, write=False):
+def _get_ab(user, guid, *, level=1):
     """按 guid 取地址簿；guid 为空时取个人地址簿。"""
     if not guid:
         return _personal_ab(user)
     ab = AddressBook.objects.filter(guid=guid).first()
     if ab is None:
         return None
-    if ab.owner_id != user.id and ab.rule < (2 if write else 1):
+    if _effective_permission(user, ab) < level:
         return None
     return ab
 
@@ -203,10 +232,16 @@ def _peer_json(peer, group_names=None, dev_info=None):
     # 个人地址簿只同步个人连接密码哈希（hash），共享地址簿只同步共享密码（password）。
     # 混用会让客户端把另一种凭据当成连接密码，甚至把密码写进个人簿。
     personal = bool(peer.ab.is_personal)
+    password = ""
+    if not personal:
+        try:
+            password = secret_store.decrypt_secret(peer.password or "")
+        except secret_store.SecretStoreError:
+            logger.warning("address book peer password cannot be decrypted: ab=%s rid=%s", peer.ab_id, peer.rid)
     return {
         "id": peer.rid,
         "hash": (peer.rhash or "") if personal else "",
-        "password": "" if personal else (peer.password or ""),
+        "password": "" if personal else password,
         "username": peer.username or info.get("username", ""),
         "hostname": peer.hostname or info.get("hostname", ""),
         "platform": peer.platform or info.get("platform", ""),
@@ -247,7 +282,7 @@ def _peer_payload(peer, group_names=None, login_name="", dev_info=None):
             "os": platform,
         },
         # 同时带上地址簿 Peer 的字段，兼容按 Peer 解析的界面
-        "hash": peer.rhash or "",
+        "hash": (peer.rhash or "") if peer.ab.is_personal else "",
         "username": username,
         "hostname": hostname,
         "platform": platform,
@@ -322,16 +357,18 @@ def ab_shared_profiles(request):
     if user is None:
         return _unauthorized()
     current, page_size = _page_params(request)
-    # 共享给所有人的地址簿（rule>0）+ 自己创建的地址簿（rule=0 时仅自己可见）
-    qs = AddressBook.objects.filter(is_personal=False).filter(Q(rule__gt=0) | Q(owner=user)).order_by("id")
+    # 只有 owner 和被显式授权的成员能看到共享地址簿。
+    qs = (
+        AddressBook.objects.filter(is_personal=False)
+        .filter(Q(owner=user) | Q(members__user=user, rule__gt=0))
+        .distinct()
+        .order_by("id")
+    )
     total, rows = _paginate(qs, current, page_size)
     data = []
     for ab in rows:
-        # 属于本人的地址簿按“可读写”下发（客户端据此允许增删联系人），
-        # 别人共享来的地址簿保持真实 rule（1=只读 / 2=读写 / 3=完全控制）。
-        rule = ab.rule
-        if ab.owner_id == user.id and rule < 2:
-            rule = 2
+        # 客户端只识别 1=只读、2=可读写；所有者和管理员按完全可写下发。
+        rule = 2 if user.is_admin or ab.owner_id == user.id else min(2, _effective_permission(user, ab))
         data.append(
             {
                 "guid": ab.guid,
@@ -376,7 +413,7 @@ def ab_peer_add(request, guid):
     token, user = _auth(request)
     if user is None:
         return _unauthorized()
-    ab = _get_ab(user, guid, write=True)
+    ab = _get_ab(user, guid, level=2)
     if ab is None:
         return JsonResponse({"error": _("地址簿不存在")}, status=404)
     data = _body(request)
@@ -391,7 +428,7 @@ def ab_peer_add(request, guid):
         rid=rid,
         defaults={
             "rhash": str(data.get("hash", "")) if ab.is_personal else "",
-            "password": "" if ab.is_personal else str(data.get("password", "")),
+            "password": "" if ab.is_personal else secret_store.encrypt_secret(str(data.get("password", ""))),
             "username": str(data.get("username", "")),
             "hostname": str(data.get("hostname", "")),
             "platform": str(data.get("platform", "")),
@@ -412,7 +449,7 @@ def ab_peer_update(request, guid):
     token, user = _auth(request)
     if user is None:
         return _unauthorized()
-    ab = _get_ab(user, guid, write=True)
+    ab = _get_ab(user, guid, level=2)
     if ab is None:
         return JsonResponse({"error": _("地址簿不存在")}, status=404)
     data = _body(request)
@@ -434,7 +471,7 @@ def _apply_peer_fields(peer, data, personal):
         peer.password = ""
     else:
         if "password" in data:
-            peer.password = str(data.get("password") or "")
+            peer.password = secret_store.encrypt_secret(str(data.get("password") or ""))
         peer.rhash = ""
     if "username" in data:
         peer.username = str(data.get("username") or "")
@@ -461,7 +498,7 @@ def ab_peer_delete(request, guid):
     token, user = _auth(request)
     if user is None:
         return _unauthorized()
-    ab = _get_ab(user, guid, write=True)
+    ab = _get_ab(user, guid, level=2)
     if ab is None:
         return JsonResponse({"error": _("地址簿不存在")}, status=404)
     ids = _body_any(request)
@@ -475,7 +512,7 @@ def ab_tag_add(request, guid):
     token, user = _auth(request)
     if user is None:
         return _unauthorized()
-    ab = _get_ab(user, guid, write=True)
+    ab = _get_ab(user, guid, level=2)
     if ab is None:
         return JsonResponse({"error": _("地址簿不存在")}, status=404)
     data = _body(request)
@@ -495,7 +532,7 @@ def ab_tag_rename(request, guid):
     token, user = _auth(request)
     if user is None:
         return _unauthorized()
-    ab = _get_ab(user, guid, write=True)
+    ab = _get_ab(user, guid, level=2)
     if ab is None:
         return JsonResponse({"error": _("地址簿不存在")}, status=404)
     data = _body(request)
@@ -526,7 +563,7 @@ def ab_tag_update(request, guid):
     token, user = _auth(request)
     if user is None:
         return _unauthorized()
-    ab = _get_ab(user, guid, write=True)
+    ab = _get_ab(user, guid, level=2)
     if ab is None:
         return JsonResponse({"error": _("地址簿不存在")}, status=404)
     data = _body(request)
@@ -542,7 +579,7 @@ def ab_tag_delete(request, guid):
     token, user = _auth(request)
     if user is None:
         return _unauthorized()
-    ab = _get_ab(user, guid, write=True)
+    ab = _get_ab(user, guid, level=2)
     if ab is None:
         return JsonResponse({"error": _("地址簿不存在")}, status=404)
     names = _body_any(request)
@@ -595,6 +632,7 @@ def bind_device(user, rid, *, force=False, uuid=""):
         return False
     if force:
         RustDeskPeer.objects.filter(rid=rid).delete()
+        RustDeskToken.objects.filter(rid=rid).delete()
     elif RustDeskPeer.objects.filter(rid=rid).exists():
         return False
     device = RustDesDevice.objects.select_for_update().filter(rid=rid).order_by("-update_time", "-id").first()
@@ -613,7 +651,12 @@ def bind_device(user, rid, *, force=False, uuid=""):
         tags="",
         rhash="",
     )
-    peer.save()
+    try:
+        with transaction.atomic():
+            peer.save()
+    except IntegrityError:
+        # 并发认领同一 rid：唯一约束只会放行一个请求。
+        return False
     ab = ensure_personal_ab(user)
     AddressBookPeer.objects.get_or_create(
         ab=ab,
@@ -626,10 +669,9 @@ def bind_device(user, rid, *, force=False, uuid=""):
 def can_manage_device(user, rid, token):
     if user.is_admin or owned_device_ids(user).filter(rid=rid).exists():
         return True
-    if not rid or token.rid != rid or not token.uuid or device_is_assigned(rid):
-        return False
-    uuid = RustDesDevice.objects.filter(rid=rid).order_by("-update_time", "-id").values_list("uuid", flat=True).first()
-    return uuid == token.uuid
+    # 未归属设备不能仅凭令牌里的 rid+uuid 放行：rid 可被猜测/枚举，uuid 也可由匿名
+    # sysinfo 伪造。设备归属只由管理员在控制台分配，或由显式开启的自动绑定产生。
+    return False
 
 
 def _device_group_names(user, rids=None):
@@ -651,12 +693,13 @@ def users(request):
     if user.is_admin:
         qs = UserProfile.objects.all().order_by("id")
     else:
-        # 客户端「设备分组」按 peer.loginName 过滤，用户列表里必须包含
-        # 共享地址簿的属主，否则普通用户看不到别人共享给自己的设备。
+        # 客户端「设备分组」按 peer.loginName 过滤；普通用户只能看到自己
+        # 以及显式共享给自己且可访问的地址簿属主，不能枚举所有共享簿所有者。
         owner_ids = set(_accessible_abs(user).filter(rule__gt=0).values_list("owner_id", flat=True))
         qs = UserProfile.objects.filter(Q(id=user.id) | Q(id__in=owner_ids), is_active=True).order_by("id")
     total, rows = _paginate(qs, current, page_size)
-    return JsonResponse({"total": total, "data": [_user_json(u) for u in rows]})
+    render = _user_json if user.is_admin else _user_summary_json
+    return JsonResponse({"total": total, "data": [render(u) for u in rows]})
 
 
 def peers(request):
@@ -898,7 +941,7 @@ def devices_cli(request):
                 peer.alias = str(data["address_book_alias"])[:30]
             if raw_password:
                 # CLI 指定的地址簿是共享簿，密码按共享密码存储（不是个人簿 hash）。
-                peer.password = raw_password[:128]
+                peer.password = secret_store.encrypt_secret(raw_password[:128])
             if data.get("address_book_note"):
                 peer.note = str(data["address_book_note"])
             peer.save()
@@ -939,6 +982,8 @@ def devices_deploy(request):
         # 换 ID 时正文 id 是新 ID，令牌里的 rid 还是旧 ID：以 uuid 绑定同一台物理设备，
         # 并要求旧 ID 确实归该用户，避免拿别人的设备令牌去抢注新 ID。
         if token.uuid != uuid_str:
+            return JsonResponse({"result": "NOT_ENABLED"})
+        if not can_manage_device(user, token.rid, token):
             return JsonResponse({"result": "NOT_ENABLED"})
         if token.rid != rid and not can_manage_device(user, token.rid, token):
             return JsonResponse({"result": "NOT_ENABLED"})
@@ -995,7 +1040,9 @@ def oidc_auth(request):
     provider = oauth.provider_for(op)
     if provider is None:
         return JsonResponse({"error": _("登录方式不存在或已停用")})
-    api_domain = str(data.get("apiDomain") or "")
+    # 不接受客户端上报的回调域名：Host 已由 ALLOWED_HOSTS 校验，避免 OIDC 回调
+    # 被引到攻击者控制的站点。显式配置 OIDC_REDIRECT_URI 时始终优先使用它。
+    api_domain = request.build_absolute_uri("/")[:255]
     try:
         state, verifier, url = oauth.begin_auth(provider, api_domain)
     except oidc.OidcError as exc:
@@ -1009,6 +1056,7 @@ def oidc_auth(request):
         api_domain=api_domain[:255],
         op=provider.op[:64],
         code_verifier=verifier[:128],
+        initiator_ip=throttle.client_ip(request)[:64],
     )
     oidc.cleanup_expired()
     return JsonResponse({"code": state, "url": url})
@@ -1023,11 +1071,20 @@ def oidc_auth_query(request):
     state = request.GET.get("code", "")
     rid = request.GET.get("id", "")
     row = OidcLogin.objects.filter(state=state).first() if state else None
-    if row is None or not rid or row.rid != rid:
+    if row is None or row.flow != OidcLogin.FLOW_CLIENT or not rid or row.rid != rid:
         return JsonResponse({"error": oidc.PENDING_ERROR})
+    if not row.initiator_ip or row.initiator_ip != throttle.client_ip(request):
+        # 轮询方必须与发起客户端同源，避免把登录链接转发给他人后取走令牌。
+        row.delete()
+        return JsonResponse({"error": oidc.PENDING_ERROR})
+    now = timezone.now()
     if row.completed_at is None or not row.access_token:
-        if (timezone.now() - row.created_at).total_seconds() > oidc.LOGIN_TTL_SECONDS:
+        if (now - row.created_at).total_seconds() > oidc.LOGIN_TTL_SECONDS:
             row.delete()
+        return JsonResponse({"error": oidc.PENDING_ERROR})
+    if (now - row.completed_at).total_seconds() > oidc.COMPLETED_LOGIN_TTL_SECONDS:
+        # 已完成但长期无人领取的结果不能成为可反复领取的令牌仓库。
+        row.delete()
         return JsonResponse({"error": oidc.PENDING_ERROR})
     try:
         access_token = secret_store.decrypt_secret(row.access_token)
@@ -1035,13 +1092,13 @@ def oidc_auth_query(request):
         logger.warning("OIDC login token cannot be decrypted")
         row.delete()
         return JsonResponse({"error": oidc.PENDING_ERROR})
-    token = RustDeskToken.objects.filter(access_token=access_token).first()
+    token = RustDeskToken.objects.filter(token_hash=client_auth.hash_token(access_token)).first()
     user = row.user
-    if token is None or user is None or (token.expires_at and token.expires_at <= timezone.now()):
+    if token is None or user is None or token.expires_at is None or token.expires_at <= timezone.now():
         row.delete()
         return JsonResponse({"error": oidc.PENDING_ERROR})
     body = {
-        "access_token": token.access_token,
+        "access_token": access_token,
         "type": "access_token",
         "tfa_type": "",
         "secret": "",
@@ -1079,6 +1136,7 @@ def console_oauth_start(request):
         api_domain=api_domain,
         op=provider.op[:64],
         code_verifier=verifier[:128],
+        initiator_ip=throttle.client_ip(request)[:64],
     )
     if request.GET.get("next") == "/web/":
         request.session["oidc_console_next"] = "/web/"
@@ -1124,6 +1182,9 @@ def oidc_callback(request):
     if not is_console and not getattr(settings, "OIDC_CLIENT_FLOW", False):
         row.delete()
         return oidc.render_page("登录失败", "客户端第三方登录未启用，请使用控制台登录或其他登录方式。", 403)
+    if not is_console and (not row.initiator_ip or row.initiator_ip != throttle.client_ip(request)):
+        row.delete()
+        return oidc.render_page("登录失败", "登录请求与发起端不一致，请在同一设备上重新发起登录。", 400)
     cookie_state = request.COOKIES.get(CONSOLE_STATE_COOKIE, "")
     if is_console and not hmac.compare_digest(cookie_state.encode("utf-8"), state.encode("utf-8")):
         row.delete()
@@ -1155,7 +1216,7 @@ def oidc_callback(request):
         response.delete_cookie(CONSOLE_STATE_COOKIE, path="/")
         return response
     row.completed_at = timezone.now()
-    row.access_token = secret_store.encrypt_secret(token.access_token)
+    row.access_token = secret_store.encrypt_secret(token.plain_token)
     row.user = user
     row.save(update_fields=["completed_at", "access_token", "user"])
     return oidc.render_page("登录成功", "已完成认证，请返回 RustDesk 客户端。")
@@ -1326,7 +1387,7 @@ def webclient_config(request):
         "apiServer": api_server,
         "relayServer": settings.RELAY_SERVER,
         "key": settings.RUSTDESK_KEY,
-        "accessToken": web_token.access_token,
+        "accessToken": web_token.plain_token,
         "userInfo": _user_json(user),
         "authCheckUrl": "/api/webclient/auth",
         "loginUrl": "/console/?next=/web/",

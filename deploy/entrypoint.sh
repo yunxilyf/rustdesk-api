@@ -33,6 +33,14 @@ if [ "${WEBCLIENT_AUTO_INSTALL:-1}" = "1" ]; then
     if [ -n "$PKG" ]; then
         if [ "${WEBCLIENT_FORCE_UPDATE:-0}" = "1" ] || [ ! -f "$WEBROOT/web/index.html" ]; then
             echo "[entrypoint] installing web client from $PKG -> $WEBROOT/web"
+            if [ ! -f "$PKG.sha256" ]; then
+                echo "[entrypoint] web client package checksum file is missing: $PKG.sha256" >&2
+                exit 1
+            fi
+            (cd "$(dirname "$PKG")" && sha256sum -c "$(basename "$PKG").sha256") || {
+                echo "[entrypoint] web client package checksum mismatch: $PKG" >&2
+                exit 1
+            }
             # 预构建包来自第三方构建链，解压前拒绝绝对路径、上级目录、符号链接和设备节点。
             if tar -tzf "$PKG" | grep -Eq '(^/|(^|/)\.\.(/|$)|^[A-Za-z]:)'; then
                 echo "[entrypoint] web client package contains an unsafe path: $PKG" >&2

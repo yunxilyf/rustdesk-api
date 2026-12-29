@@ -1,10 +1,9 @@
 # -*- coding: utf-8 -*-
 """登录失败节流。
 
-默认使用 Django 缓存框架的 default 别名：
-- 单进程部署：LocMem（Django 本地内存），开箱即用；
-- 多进程/多实例部署：设置 CACHE_URL=redis://... 并安装 django-redis，
-  节流才会全局生效（见 docs/deployment.md）。
+默认使用 Django 缓存框架的 default 别名：settings 未配置共享缓存时使用数据库缓存，
+单进程部署也可用 LocMem；设置 CACHE_URL=redis://... 并安装 django-redis 后优先使用 Redis。
+Redis 不可用时节流 fail-closed，避免绕过登录/IP 限制（见 docs/deployment.md）。
 
 缓存键做 SHA1 摘要，避免用户名/邮箱里的特殊字符与超长键，也不把明文 IP、
 用户名写进 Redis 键空间。
@@ -91,23 +90,38 @@ def _key(scope, request, username):
     return KEY % digest
 
 
+def client_ip(request):
+    """公开的客户端 IP 解析入口；只在已配置的可信代理跳数内采用转发头。"""
+    return _client_ip(request)
+
+
 def blocked(scope, request, username):
-    return (cache.get(_key(scope, request, username)) or 0) >= settings.LOGIN_MAX_ATTEMPTS
+    try:
+        return (cache.get(_key(scope, request, username)) or 0) >= settings.LOGIN_MAX_ATTEMPTS
+    except Exception:
+        # 限流后端不可用时按“已封锁”处理，避免故障期间暴力尝试被放行。
+        return True
 
 
 def fail(scope, request, username):
-    key = _key(scope, request, username)
-    if cache.add(key, 1, settings.LOGIN_LOCK_SECONDS):
-        return 1
     try:
-        return cache.incr(key)
-    except ValueError:  # 过期后并发
-        cache.add(key, 1, settings.LOGIN_LOCK_SECONDS)
-        return 1
+        key = _key(scope, request, username)
+        if cache.add(key, 1, settings.LOGIN_LOCK_SECONDS):
+            return 1
+        try:
+            return cache.incr(key)
+        except ValueError:  # 过期后并发
+            cache.add(key, 1, settings.LOGIN_LOCK_SECONDS)
+            return 1
+    except Exception:
+        return 0
 
 
 def reset(scope, request, username):
-    cache.delete(_key(scope, request, username))
+    try:
+        cache.delete(_key(scope, request, username))
+    except Exception:
+        pass
 
 
 def _ip_key(scope, request):
@@ -118,18 +132,24 @@ def _ip_key(scope, request):
 
 def ip_blocked(scope, request):
     """同一来源 IP 跨用户名尝试的登录失败计数。"""
-    return (cache.get(_ip_key(scope, request)) or 0) >= getattr(settings, "LOGIN_IP_MAX_ATTEMPTS", 30)
+    try:
+        return (cache.get(_ip_key(scope, request)) or 0) >= getattr(settings, "LOGIN_IP_MAX_ATTEMPTS", 30)
+    except Exception:
+        return True
 
 
 def ip_fail(scope, request):
-    key = _ip_key(scope, request)
-    if cache.add(key, 1, settings.LOGIN_LOCK_SECONDS):
-        return 1
     try:
-        return cache.incr(key)
-    except ValueError:
-        cache.add(key, 1, settings.LOGIN_LOCK_SECONDS)
-        return 1
+        key = _ip_key(scope, request)
+        if cache.add(key, 1, settings.LOGIN_LOCK_SECONDS):
+            return 1
+        try:
+            return cache.incr(key)
+        except ValueError:
+            cache.add(key, 1, settings.LOGIN_LOCK_SECONDS)
+            return 1
+    except Exception:
+        return 0
 
 
 def _rate_key(scope, request, extra=""):
@@ -140,16 +160,22 @@ def _rate_key(scope, request, extra=""):
 
 def too_many(scope, request, limit, window, extra=""):
     """固定窗口限流：达到上限返回 True。"""
-    return (cache.get(_rate_key(scope, request, extra)) or 0) >= limit
+    try:
+        return (cache.get(_rate_key(scope, request, extra)) or 0) >= limit
+    except Exception:
+        return True
 
 
 def hit(scope, request, window, extra=""):
     """记一次请求；窗口内首次写入时设置过期时间。"""
-    key = _rate_key(scope, request, extra)
-    if cache.add(key, 1, window):
-        return 1
     try:
-        return cache.incr(key)
-    except ValueError:
-        cache.add(key, 1, window)
-        return 1
+        key = _rate_key(scope, request, extra)
+        if cache.add(key, 1, window):
+            return 1
+        try:
+            return cache.incr(key)
+        except ValueError:
+            cache.add(key, 1, window)
+            return 1
+    except Exception:
+        return 0

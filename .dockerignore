@@ -18,6 +18,7 @@ _tmp/
 **/*.log
 api/tests/
 data/
+secrets/
 db/
 docs/
 e2e/

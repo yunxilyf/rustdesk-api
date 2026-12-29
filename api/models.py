@@ -2,6 +2,7 @@
 
 from .models_pro import (
     AddressBook,
+    AddressBookMember,
     AddressBookPeer,
     AddressBookTag,
     DeviceGroup,
@@ -29,6 +30,7 @@ from .models_work import (
 
 __all__ = [
     "AddressBook",
+    "AddressBookMember",
     "AddressBookPeer",
     "AddressBookTag",
     "ConnLog",

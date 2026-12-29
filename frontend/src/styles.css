@@ -837,6 +837,24 @@ code {
   max-width: 132px;
 }
 
+.flow-endpoint {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 0;
+}
+
+.flow-meta {
+  max-width: 156px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--app-muted);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
 .flow-arrow {
   color: var(--app-muted);
   display: inline-flex;
@@ -1207,6 +1225,16 @@ code {
   align-items: center;
   gap: 4px;
   min-width: 0;
+}
+
+.mobile-flow .flow-endpoint {
+  max-width: 100%;
+}
+
+.mobile-flow .flow-meta {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .mobile-flow-label {
@@ -1718,6 +1746,23 @@ code {
   margin-bottom: 16px;
 }
 
+.login-status-error {
+  margin-bottom: 16px;
+}
+
+.login-status-error .t-alert {
+  margin-bottom: 4px;
+}
+
+.login-status-error .t-button {
+  padding-right: 0;
+  padding-left: 0;
+}
+
+.login-register-btn {
+  margin-top: 12px;
+}
+
 .login-switch {
   margin-top: 16px;
   text-align: center;
@@ -2180,5 +2225,49 @@ code {
     content: '';
     position: absolute;
     inset: -12px;
+  }
+}
+
+.member-list {
+  margin: 12px 0;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.member-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--td-component-border);
+}
+
+.member-name {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.member-add {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 130px auto;
+  gap: 8px;
+  align-items: center;
+  margin-top: 12px;
+}
+
+@media (max-width: 520px) {
+  .member-row {
+    flex-wrap: wrap;
+  }
+
+  .member-add {
+    grid-template-columns: minmax(0, 1fr) 110px;
+  }
+
+  .member-add > :last-child {
+    grid-column: 1 / -1;
   }
 }

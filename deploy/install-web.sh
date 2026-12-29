@@ -6,6 +6,10 @@ WEBROOT="${1:-/opt/rustdesk-api/webroot}"
 PKG="${2:-$(cd "$(dirname "$0")" && pwd)/web/rustdesk-web-1.5.3.tar.gz}"
 
 [[ -f "$PKG" ]] || { echo "找不到安装包：$PKG" >&2; exit 1; }
+[[ -f "$PKG.sha256" ]] || { echo "找不到校验文件：$PKG.sha256" >&2; exit 1; }
+(cd "$(dirname "$PKG")" && sha256sum -c "$(basename "$PKG").sha256") || {
+  echo "安装包校验失败：$PKG" >&2; exit 1
+}
 # 预构建包来自第三方构建链，解压前拒绝绝对路径、上级目录、符号链接和设备节点。
 if tar -tzf "$PKG" | grep -Eq '(^/|(^|/)\.\.(/|$)|^[A-Za-z]:)'; then
   echo "安装包包含不安全的路径：$PKG" >&2; exit 1
