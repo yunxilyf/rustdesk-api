@@ -1,4 +1,17 @@
 services:
+  migrate:
+    image: rustdesk-api:local
+    entrypoint: ["python", "manage.py", "migrate", "--noinput"]
+    env_file:
+      - ../.env
+    environment:
+      - TZ=Asia/Shanghai
+      - DEBUG=0
+      - SECRET_KEY=${SECRET_KEY:?请在 .env 中设置随机 SECRET_KEY}
+    volumes:
+      - ../data/db:/app/db
+    restart: "no"
+
   rustdesk-api:
     build:
       context: ..
@@ -6,6 +19,9 @@ services:
     image: rustdesk-api:local
     container_name: rustdeskapi
     restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
     ports:
       - "127.0.0.1:21114:21114"
     env_file:
@@ -17,6 +33,7 @@ services:
       - WEB_CONCURRENCY=2
       - WEB_THREADS=4
       - WEBCLIENT_AUTO_INSTALL=1
+      - RUN_MIGRATIONS=0
       - SECRET_KEY=${SECRET_KEY:?请在 .env 中设置随机 SECRET_KEY}
       # 网页远控的 WebSocket 指向宿主机上的 hbbs/hbbr；容器内已带 nginx
       - HBBS_WS=${HBBS_WS:-host.docker.internal:21118}

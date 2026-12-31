@@ -282,14 +282,10 @@ if CACHE_URL.startswith(("redis://", "rediss://", "unix://")):
             }
         }
         CACHE_BACKEND = "redis"
-    except ImportError:
-        CACHES = {
-            "default": {
-                "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
-                "LOCATION": "rustdesk-locmem",
-            }
-        }
-        CACHE_BACKEND = "locmem (未安装 django-redis)"
+    except ImportError as exc:
+        # 配了 Redis 却悄悄退回 LocMem，会让多 worker 的登录节流各算各的；
+        # 宁可启动失败，也不在运维以为已启用共享缓存时静默降级。
+        raise ImproperlyConfigured("CACHE_URL 已配置为 Redis，但未安装 django-redis（requirements-prod.txt）") from exc
 else:
     if env_str("CACHE_BACKEND", "db").strip().lower() in ("locmem", "local", "memory"):
         CACHES = {

@@ -168,6 +168,8 @@ WantedBy=multi-user.target
 
 容器中的 nginx、Django 与 gunicorn 均以非 root 用户 `app`（UID/GID 10001）运行。挂载到 `/app/db`、`/app/records`、`/app/logs`、`/app/webroot` 的宿主机目录需允许 UID 10001 写入（例如 `chown -R 10001:10001 data webroot`）；如果使用外部数据库则无需挂载 `/app/db`。内置 nginx 只允许与 `Host` 同源的浏览器 WebSocket Upgrade 访问 `/ws/id` 与 `/ws/relay`，并对每 IP 的 API 请求和并发连接做基础限流；更严格的边缘限流建议在宿主机反代或防火墙配置。
 
+Compose 模板把数据库迁移拆成一次性的 `migrate` 服务，应用服务通过 `depends_on: condition: service_completed_successfully` 等它成功退出后才启动；应用容器默认 `RUN_MIGRATIONS=0`，不会在每次重启时自动执行迁移。手工升级或单容器部署请先运行 `python manage.py migrate --noinput`（Compose 中为 `docker compose run --rm migrate`）再启动应用；仅在确认只有一个应用实例时，才可显式设置 `RUN_MIGRATIONS=1` 让入口脚本代为迁移。`CLEANUP_INTERVAL_SECONDS` 控制容器内过期 OIDC 登录记录的清理周期，默认 3600 秒，设为 0 可关闭（独立包使用同名变量）。
+
 设备重装或系统重装后 UUID 会变化。所有已登记设备更换 UUID 都需要管理员确认，普通后台上报不会直接改写身份：
 
 1. 在 Django 后台「设备」列表选中该设备，执行「允许所选设备重新登记（10 分钟）」。
@@ -228,7 +230,7 @@ server {
 ```bash
 # 公网只返回 {"status":"ok"}；本机或带 HEALTH_TOKEN 才返回版本/数据库/缓存详情
 curl -fsS https://rd.example.com/api/health
-# {"status":"ok","version":"v1.2.5","database":"ok","cache":"ok",
+# {"status":"ok","version":"v1.2.6","database":"ok","cache":"ok",
 #  "cache_backend":"redis","debug":false}
 ```
 

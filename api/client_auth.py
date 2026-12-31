@@ -58,21 +58,23 @@ def issue_token(user, rid, uuid, expires_at=None, *, token_value=None):
     Web 令牌可由调用方提供会话派生的确定性值，从而支持刷新复用。
     """
     now = timezone.now()
-    token = RustDeskToken.objects.filter(uid=user.id, rid=rid).first()
-    if token is None:
-        token = RustDeskToken(uid=user.id, rid=rid)
     value = token_value or generate_token()
     if len(value) != TOKEN_LENGTH:
         raise ValueError("client token must be 43 characters")
-    token.access_token = ""
-    token.token_hash = hash_token(value)
-    token.username = user.username[: RustDeskToken._meta.get_field("username").max_length]
-    token.uuid = uuid
     expires = now + timedelta(seconds=settings.TOKEN_TTL_SECONDS)
     if expires_at is not None and expires_at < expires:
         expires = expires_at
-    token.expires_at = max(expires, now + timedelta(seconds=1))
-    token.save()
+    token, _created = RustDeskToken.objects.update_or_create(
+        uid=user.id,
+        rid=rid,
+        defaults={
+            "access_token": "",
+            "token_hash": hash_token(value),
+            "username": user.username[: RustDeskToken._meta.get_field("username").max_length],
+            "uuid": uuid,
+            "expires_at": max(expires, now + timedelta(seconds=1)),
+        },
+    )
     token.plain_token = value
     return token
 

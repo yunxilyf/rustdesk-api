@@ -88,6 +88,8 @@ curl -fsS http://127.0.0.1:21114/api/health
 
 从源码构建时，在仓库根目录准备 `.env`，创建并授权数据目录（Linux 下 `mkdir -p data/db data/records data/logs webroot && sudo chown -R 10001:10001 data webroot`），然后运行 `docker compose --env-file .env -f deploy/docker-compose.prod.yaml up -d --build`。构建镜像会从 `frontend/` 生成控制台资源。详细配置见 [生产部署指南](docs/deployment.md)。
 
+Compose 会先运行一次性的 `migrate` 服务，成功后才启动应用容器；应用容器默认不会在重启时自动迁移。升级或手工部署时请先执行迁移（`docker compose run --rm migrate` 或 `python manage.py migrate --noinput`），确认成功后再启动服务。
+
 ## 从旧版升级
 
 - 生产启动需要部署方配置的随机 `SECRET_KEY`。使用过旧版默认管理员密码的实例，应轮换该密码。

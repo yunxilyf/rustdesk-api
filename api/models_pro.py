@@ -43,6 +43,23 @@ class AddressBook(models.Model):
         verbose_name = _("地址簿")
         verbose_name_plural = _("地址簿列表")
         ordering = ["id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["owner"],
+                condition=models.Q(is_personal=True),
+                name="uniq_personal_ab_owner",
+            ),
+            models.UniqueConstraint(
+                fields=["owner", "name"],
+                condition=models.Q(is_personal=False),
+                name="uniq_shared_ab_owner_name",
+            ),
+            models.UniqueConstraint(
+                fields=["name"],
+                condition=models.Q(is_personal=False, owner__isnull=True),
+                name="uniq_shared_ab_global_name",
+            ),
+        ]
 
     def __str__(self):
         return "%s(%s)" % (self.name or self.guid, self.guid)
@@ -148,6 +165,14 @@ class DeviceGroup(models.Model):
         verbose_name = _("设备分组")
         verbose_name_plural = _("设备分组")
         ordering = ["id"]
+        constraints = [
+            models.UniqueConstraint(fields=["owner", "name"], name="uniq_device_group_owner_name"),
+            models.UniqueConstraint(
+                fields=["name"],
+                condition=models.Q(owner__isnull=True),
+                name="uniq_device_group_global_name",
+            ),
+        ]
 
     def __str__(self):
         return self.name or self.guid
@@ -231,6 +256,8 @@ class OidcLogin(models.Model):
     op = models.CharField(_("登录选项"), max_length=64, blank=True, default="")
     code_verifier = models.CharField(_("PKCE 校验值"), max_length=128, blank=True, default="")
     created_at = models.DateTimeField(_("创建时间"), auto_now_add=True)
+    # 回调先原子抢占该行再换取 token；并发重复回调不能删除已完成的登录结果。
+    claimed_at = models.DateTimeField(_("处理时间"), null=True, blank=True)
     completed_at = models.DateTimeField(_("完成时间"), null=True, blank=True)
     access_token = models.CharField(_("访问令牌"), max_length=255, blank=True, default="")
     user = models.ForeignKey(

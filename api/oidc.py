@@ -458,11 +458,13 @@ def user_payload(user):
 
 
 def cleanup_expired():
+    """删除过期的 OIDC 待登录/已完成记录，返回删除条数。"""
     now = timezone.now()
     pending_cutoff = now - timedelta(seconds=LOGIN_TTL_SECONDS * 2)
     completed_cutoff = now - timedelta(seconds=COMPLETED_LOGIN_TTL_SECONDS * 2)
-    OidcLogin.objects.filter(created_at__lt=pending_cutoff).delete()
-    OidcLogin.objects.filter(completed_at__lt=completed_cutoff).delete()
+    pending, _ = OidcLogin.objects.filter(created_at__lt=pending_cutoff).delete()
+    completed, _ = OidcLogin.objects.filter(completed_at__lt=completed_cutoff).delete()
+    return pending + completed
 
 
 def render_page(title, message, status=200):

@@ -19,6 +19,7 @@ import urllib.parse
 import urllib.request
 
 from django.conf import settings
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from api import oidc, secret_store
@@ -356,15 +357,31 @@ def resolve_user(provider, claims):
     if not settings_store.allow_registration():
         # 管理员关闭自助注册后，第三方登录也不能绕过这个开关建号
         raise oidc.OidcError("管理员已关闭自助注册，无法通过第三方登录创建账号，请联系管理员开通。")
-    user = _create_user(provider, claims, openid)
-    UserOauth.objects.get_or_create(
-        op=provider.op,
-        oauth_type=oauth_type,
-        issuer=issuer,
-        openid=openid,
-        defaults={"user": user},
-    )
-    return user
+    try:
+        with transaction.atomic():
+            user = _create_user(provider, claims, openid)
+            UserOauth.objects.create(
+                op=provider.op,
+                oauth_type=oauth_type,
+                issuer=issuer,
+                openid=openid,
+                user=user,
+            )
+        return user
+    except IntegrityError:
+        # 同一第三方身份的两个首次回调并发时，唯一约束会阻止重复绑定；
+        # 此时撤销本次新建的本地账号，改用已经成功绑定的那个账号。
+        link = (
+            UserOauth.objects.select_related("user")
+            .filter(op=provider.op, oauth_type=oauth_type, issuer=issuer, openid=openid)
+            .first()
+        )
+        if link is None:
+            raise
+        if not link.user.is_active:
+            raise oidc.OidcError("该账号已被禁用")
+        _touch_profile(link.user, claims)
+        return link.user
 
 
 def complete_login(provider, row, code):

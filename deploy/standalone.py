@@ -10,12 +10,17 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import secrets
 import shutil
 import sys
 import tarfile
+import threading
+import time
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 
 def _lan_ip() -> str | None:
@@ -237,6 +242,24 @@ def main() -> int:
     # db 缓存后端需要 rustdesk_cache 表；Docker 镜像由 entrypoint.sh 建，裸机包在这里建。
     call_command("createcachetable", verbosity=0)
 
+    # 独立包没有外部 cron：用守护线程定期清理过期 OIDC 记录。
+    try:
+        cleanup_interval = int(os.environ.get("CLEANUP_INTERVAL_SECONDS", "3600"))
+    except ValueError:
+        cleanup_interval = 3600
+    if cleanup_interval > 0:
+        call_command("cleanup_expired_logins", verbosity=0)
+
+        def _cleanup_loop() -> None:
+            while True:
+                time.sleep(cleanup_interval)
+                try:
+                    call_command("cleanup_expired_logins", verbosity=0)
+                except Exception:
+                    logger.exception("OIDC cleanup failed")
+
+        threading.Thread(target=_cleanup_loop, name="oidc-cleanup", daemon=True).start()
+
     try:
         from waitress import serve
 
@@ -283,7 +306,6 @@ def main() -> int:
 
         if os.environ.get("OPEN_BROWSER", "1").lower() not in ("0", "false", "no", "off"):
             if _has_desktop():
-                import threading
                 import webbrowser
 
                 def _open_console() -> None:

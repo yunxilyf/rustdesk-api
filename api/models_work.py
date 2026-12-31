@@ -26,6 +26,9 @@ class RustDeskToken(models.Model):
         ordering = ("-username",)
         verbose_name = "Token"
         verbose_name_plural = _("Token列表")
+        constraints = [
+            models.UniqueConstraint(fields=["uid", "rid"], name="uniq_token_uid_rid"),
+        ]
         indexes = [
             models.Index(fields=["rid", "uuid"], name="idx_token_rid_uuid"),
         ]

@@ -18,11 +18,32 @@ mkdir -p /app/db /app/records /app/logs /tmp/rustdesk-api/nginx.d \
     /tmp/rustdesk-api/nginx-body /tmp/rustdesk-api/nginx-proxy \
     /tmp/rustdesk-api/nginx-fastcgi /tmp/rustdesk-api/nginx-uwsgi /tmp/rustdesk-api/nginx-scgi
 
-echo "[entrypoint] applying database migrations ..."
-python manage.py migrate --noinput
+if [ "${RUN_MIGRATIONS:-0}" = "1" ]; then
+    echo "[entrypoint] RUN_MIGRATIONS=1: applying database migrations ..."
+    python manage.py migrate --noinput
+else
+    echo "[entrypoint] skipping database migrations (run the migrate service or manage.py migrate before starting)."
+fi
 
 # 数据库缓存表（CACHE_BACKEND=db 时用于多 worker 共享限流计数）；已存在时命令会自动跳过。
 python manage.py createcachetable
+
+# OIDC 登录状态不只在发起登录时清理：进程启动后每小时清一次过期记录。
+CLEANUP_INTERVAL="${CLEANUP_INTERVAL_SECONDS:-3600}"
+case "$CLEANUP_INTERVAL" in
+    ''|*[!0-9]*)
+        echo "[entrypoint] 非法的 CLEANUP_INTERVAL_SECONDS: ${CLEANUP_INTERVAL}" >&2
+        exit 1
+        ;;
+esac
+if [ "$CLEANUP_INTERVAL" -gt 0 ]; then
+    (
+        while true; do
+            sleep "$CLEANUP_INTERVAL"
+            python manage.py cleanup_expired_logins || echo "[entrypoint] OIDC cleanup failed; will retry." >&2
+        done
+    ) &
+fi
 
 # 网页远控静态包：镜像内自带 deploy/web/rustdesk-web-*.tar.gz。
 # 首次启动解压到挂载的 WEBROOT（默认 /app/webroot），已存在则跳过；

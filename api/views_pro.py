@@ -21,16 +21,16 @@ from urllib.parse import urlsplit
 from django.conf import settings
 from django.contrib.auth import login as auth_login
 from django.db import IntegrityError, transaction
-from django.db.models import Q
+from django.db.models import Exists, Max, Min, OuterRef, Q
 from django.http import HttpResponse, HttpResponseRedirect, JsonResponse
 from django.utils import timezone
 from django.utils.translation import gettext as _
 
+from . import addressbook_service as ab_service
 from . import client_auth, oauth, oidc, secret_store, throttle
 from .client_auth import authenticate_client as _auth
 from .models import (
     AddressBook,
-    AddressBookMember,
     AddressBookPeer,
     AddressBookTag,
     ConnLog,
@@ -185,44 +185,21 @@ def _empty_ok():
 
 
 def _personal_ab(user):
-    ab = AddressBook.objects.filter(owner=user, is_personal=True).order_by("id").first()
-    if ab is None:
-        ab = AddressBook.objects.create(
-            guid=uuid.uuid4().hex,
-            owner=user,
-            name=_("个人地址簿"),
-            is_personal=True,
-        )
-    return ab
+    return ab_service.ensure_personal_ab(user)
 
 
 def _effective_permission(user, ab):
     """返回用户对地址簿的有效权限：0 无权限，1 只读，2 读写联系人，3 完全控制。"""
-    if user.is_admin or ab.owner_id == user.id:
-        return 3
-    if ab.rule <= 0:
-        return 0
-    member = AddressBookMember.objects.filter(ab=ab, user=user).values_list("permission", flat=True).first()
-    if member is None:
-        return 0
-    return max(0, min(3, int(member), int(ab.rule)))
+    return ab_service.effective_permission(user, ab)
 
 
 def _accessible_abs(user):
-    if user.is_admin:
-        return AddressBook.objects.all()
-    return AddressBook.objects.filter(Q(owner=user) | Q(members__user=user, rule__gt=0)).distinct()
+    return ab_service.accessible_abs(user)
 
 
 def _get_ab(user, guid, *, level=1):
     """按 guid 取地址簿；guid 为空时取个人地址簿。"""
-    if not guid:
-        return _personal_ab(user)
-    ab = AddressBook.objects.filter(guid=guid).first()
-    if ab is None:
-        return None
-    if _effective_permission(user, ab) < level:
-        return None
+    ab, _status = ab_service.get_addressbook(user, guid, level=level)
     return ab
 
 
@@ -297,9 +274,7 @@ def _tag_json(tag):
 
 def _legacy_to_ab(user):
     """把旧表里的地址簿数据迁移到 AddressBook，只在首次访问时执行。"""
-    ab = AddressBook.objects.filter(owner=user, is_personal=True).order_by("id").first()
-    if ab is None:
-        ab = AddressBook.objects.create(guid=uuid.uuid4().hex, owner=user, name=_("个人地址簿"), is_personal=True)
+    ab = ab_service.ensure_personal_ab(user)
     old_tags = RustDeskTag.objects.filter(uid=str(user.id))
     for t in old_tags:
         color = 0
@@ -319,7 +294,7 @@ def _legacy_to_ab(user):
                 "hostname": p.hostname or "",
                 "platform": p.platform or "",
                 "alias": p.alias or "",
-                "tags": p.tags or "",
+                "tags": ab_service.prepare_peer_tags(ab, p.tags or ""),
             },
         )
     return ab
@@ -420,27 +395,25 @@ def ab_peer_add(request, guid):
     rid = str(data.get("id", "")).strip()
     if not rid:
         return JsonResponse({"error": _("缺少设备 ID")}, status=400)
-    tags = data.get("tags")
-    if isinstance(tags, list):
-        tags = ",".join([str(t) for t in tags])
-    peer, created = AddressBookPeer.objects.get_or_create(
-        ab=ab,
-        rid=rid,
-        defaults={
-            "rhash": str(data.get("hash", "")) if ab.is_personal else "",
-            "password": "" if ab.is_personal else secret_store.encrypt_secret(str(data.get("password", ""))),
-            "username": str(data.get("username", "")),
-            "hostname": str(data.get("hostname", "")),
-            "platform": str(data.get("platform", "")),
-            "alias": str(data.get("alias", "")),
-            "tags": tags or "",
-            "note": str(data.get("note", "")),
-            "login_name": str(data.get("loginName", "")),
-        },
-    )
-    if not created:
-        _apply_peer_fields(peer, data, ab.is_personal)
-        peer.save()
+    with transaction.atomic():
+        peer, created = AddressBookPeer.objects.get_or_create(
+            ab=ab,
+            rid=rid,
+            defaults={
+                "rhash": str(data.get("hash", "")) if ab.is_personal else "",
+                "password": "" if ab.is_personal else secret_store.encrypt_secret(str(data.get("password", ""))),
+                "username": str(data.get("username", "")),
+                "hostname": str(data.get("hostname", "")),
+                "platform": str(data.get("platform", "")),
+                "alias": str(data.get("alias", "")),
+                "tags": ab_service.prepare_peer_tags(ab, data.get("tags")),
+                "note": str(data.get("note", "")),
+                "login_name": str(data.get("loginName", "")),
+            },
+        )
+        if not created:
+            _apply_peer_fields(peer, data, ab.is_personal, ab=ab)
+            peer.save()
     return _empty_ok()
 
 
@@ -457,12 +430,13 @@ def ab_peer_update(request, guid):
     peer = ab.peers.filter(rid=rid).first() if rid else None
     if peer is None:
         return JsonResponse({"error": _("设备不存在")}, status=404)
-    _apply_peer_fields(peer, data, ab.is_personal)
-    peer.save()
+    with transaction.atomic():
+        _apply_peer_fields(peer, data, ab.is_personal, ab=ab)
+        peer.save()
     return _empty_ok()
 
 
-def _apply_peer_fields(peer, data, personal):
+def _apply_peer_fields(peer, data, personal, ab=None):
     # 个人地址簿只接受 hash（个人连接密码哈希），共享地址簿只接受 password。
     # 客户端本应在发送前自行剥离，这里再兜底一次，避免凭据串到错误字段。
     if personal:
@@ -486,11 +460,10 @@ def _apply_peer_fields(peer, data, personal):
     if "loginName" in data:
         peer.login_name = str(data.get("loginName") or "")
     if "tags" in data:
-        tags = data.get("tags")
-        if isinstance(tags, list):
-            peer.tags = ",".join([str(t) for t in tags])
-        else:
-            peer.tags = str(tags or "")
+        names = ab_service.normalize_tag_names(data.get("tags"))
+        if ab is not None:
+            ab_service.ensure_tag_rows(ab, names)
+        peer.tags = ",".join(names)
 
 
 def ab_peer_delete(request, guid):
@@ -521,9 +494,10 @@ def ab_tag_add(request, guid):
         return JsonResponse({"error": _("缺少标签名")}, status=400)
     if len(name) > 64:
         return JsonResponse({"error": _("标签名过长")}, status=400)
-    AddressBookTag.objects.update_or_create(
-        ab=ab, name=name, defaults={"color": normalize_color(data.get("color"), name)}
-    )
+    try:
+        ab_service.add_tag(ab, name, data.get("color"))
+    except ab_service.AddressBookError as exc:
+        return JsonResponse({"error": exc.message}, status=400 if exc.status == 409 else exc.status)
     return _empty_ok()
 
 
@@ -542,19 +516,10 @@ def ab_tag_rename(request, guid):
         return JsonResponse({"error": _("缺少标签名")}, status=400)
     if len(new) > 64:
         return JsonResponse({"error": _("标签名过长")}, status=400)
-    tag = ab.tags.filter(name=old).first()
-    if tag is None:
-        return JsonResponse({"error": _("标签不存在")}, status=404)
-    if new != old and ab.tags.filter(name=new).exists():
-        return JsonResponse({"error": _("标签名已存在")}, status=400)
-    tag.name = new
-    tag.save()
-    for peer in ab.peers.all():
-        names = [t for t in (peer.tags or "").split(",") if t]
-        if old in names:
-            names = [new if t == old else t for t in names]
-            peer.tags = ",".join(names)
-            peer.save()
+    try:
+        ab_service.rename_tag(ab, old, new)
+    except ab_service.AddressBookError as exc:
+        return JsonResponse({"error": exc.message}, status=400 if exc.status == 409 else exc.status)
     return _empty_ok()
 
 
@@ -568,9 +533,10 @@ def ab_tag_update(request, guid):
         return JsonResponse({"error": _("地址簿不存在")}, status=404)
     data = _body(request)
     name = str(data.get("name", ""))
-    updated = ab.tags.filter(name=name).update(color=normalize_color(data.get("color"), name))
-    if not updated:
-        return JsonResponse({"error": _("标签不存在")}, status=404)
+    try:
+        ab_service.update_tag_color(ab, name, data.get("color"))
+    except ab_service.AddressBookError as exc:
+        return JsonResponse({"error": exc.message}, status=400 if exc.status == 409 else exc.status)
     return _empty_ok()
 
 
@@ -584,12 +550,7 @@ def ab_tag_delete(request, guid):
         return JsonResponse({"error": _("地址簿不存在")}, status=404)
     names = _body_any(request)
     if isinstance(names, list):
-        names = [str(n) for n in names]
-        ab.tags.filter(name__in=names).delete()
-        for peer in ab.peers.all():
-            tags = [t for t in (peer.tags or "").split(",") if t and t not in names]
-            peer.tags = ",".join(tags)
-            peer.save()
+        ab_service.delete_tags(ab, names)
     return _empty_ok()
 
 
@@ -609,16 +570,7 @@ def device_is_assigned(rid):
 
 def ensure_personal_ab(user):
     """返回用户的个人地址簿，不存在时创建。"""
-    ab = AddressBook.objects.filter(owner=user, is_personal=True).order_by("id").first()
-    if ab is None:
-        ab = AddressBook.objects.create(
-            guid=uuid.uuid4().hex,
-            owner=user,
-            name="%s 的地址簿" % user.username,
-            is_personal=True,
-            rule=0,
-        )
-    return ab
+    return ab_service.ensure_personal_ab(user)
 
 
 @transaction.atomic
@@ -710,26 +662,36 @@ def peers(request):
     current, page_size = _page_params(request)
 
     ab_ids = list(_accessible_abs(user).values_list("id", flat=True))
-    # 同一设备可能同时出现在个人簿、共享簿和设备表中。这里只保留 rid 列表用于
-    # 去重和计数，当前页的模型对象在分页后再加载，避免大地址簿整表进内存。
-    seen = set()
-    ordered_rids = []
-    ab_rids = AddressBookPeer.objects.filter(ab_id__in=ab_ids).order_by("id").values_list("rid", flat=True).iterator()
-    for rid in ab_rids:
-        if rid not in seen:
-            seen.add(rid)
-            ordered_rids.append(rid)
+    # 同一设备可能同时出现在个人簿、共享簿和设备表中。分别在数据库里去重计数，
+    # 再按“地址簿在前、设备在后”的顺序只取当前页，避免大地址簿整表进内存。
+    ab_qs = (
+        AddressBookPeer.objects.filter(ab_id__in=ab_ids)
+        .values("rid")
+        .annotate(first_id=Min("id"))
+        .order_by("first_id")
+        .values_list("rid", flat=True)
+    )
+    ab_total = ab_qs.count()
     devices = RustDesDevice.objects.order_by("-update_time")
     if not user.is_admin:
         devices = devices.filter(rid__in=owned_device_ids(user))
-    for rid in devices.values_list("rid", flat=True).iterator():
-        if rid not in seen:
-            seen.add(rid)
-            ordered_rids.append(rid)
-
-    total = len(ordered_rids)
+    devices = devices.exclude(Exists(AddressBookPeer.objects.filter(ab_id__in=ab_ids, rid=OuterRef("rid"))))
+    dev_qs = (
+        devices.values("rid")
+        .annotate(latest=Max("update_time"), last_id=Max("id"))
+        .order_by("-latest", "-last_id")
+        .values_list("rid", flat=True)
+    )
+    dev_total = dev_qs.count()
+    total = ab_total + dev_total
     start = (current - 1) * page_size
-    page_rids = ordered_rids[start : start + page_size]
+    page_rids = []
+    if start < ab_total:
+        page_rids.extend(ab_qs[start : min(start + page_size, ab_total)])
+    remaining = page_size - len(page_rids)
+    if remaining > 0:
+        dev_start = max(0, start - ab_total)
+        page_rids.extend(dev_qs[dev_start : dev_start + remaining])
     if not page_rids:
         return JsonResponse({"total": total, "data": []})
 
@@ -883,11 +845,14 @@ def _clean_display_name(value, label):
 
 
 def _first_or_create(model, lookup, defaults=None):
-    """同名数据可能重复：按 id 取最早一条，避免 get_or_create 抛 MultipleObjectsReturned。"""
-    obj = model.objects.filter(**lookup).order_by("id").first()
-    if obj is not None:
-        return obj, False
-    return model.objects.create(**lookup, **(defaults or {})), True
+    """并发安全地获取或创建；唯一约束冲突时重读已存在的那一行。"""
+    try:
+        return model.objects.get_or_create(**lookup, defaults=defaults or {})
+    except IntegrityError:
+        obj = model.objects.filter(**lookup).order_by("id").first()
+        if obj is not None:
+            return obj, False
+        raise
 
 
 def devices_cli(request):
@@ -931,12 +896,12 @@ def devices_cli(request):
             peer, _created = AddressBookPeer.objects.get_or_create(ab=ab, rid=rid)
             tag = str(data.get("address_book_tag", "")).strip()
             if tag:
-                AddressBookTag.objects.get_or_create(ab=ab, name=tag[:60])
+                ab_service.add_tag(ab, tag[:60])
                 # CLI 是“追加分配”，不能清掉设备在共享簿里已有的标签。
-                existing = [t for t in (peer.tags or "").split(",") if t]
+                existing = ab_service.normalize_tag_names(peer.tags)
                 if tag[:60] not in existing:
                     existing.append(tag[:60])
-                peer.tags = ",".join(existing)[:255]
+                peer.tags = ab_service.prepare_peer_tags(ab, existing)
             if data.get("address_book_alias"):
                 peer.alias = str(data["address_book_alias"])[:30]
             if raw_password:
@@ -1189,6 +1154,14 @@ def oidc_callback(request):
     if is_console and not hmac.compare_digest(cookie_state.encode("utf-8"), state.encode("utf-8")):
         row.delete()
         return oidc.render_page("登录失败", "登录请求与当前浏览器不匹配，请重新发起登录。", 400)
+    # 回调可能被并发或重放：先原子抢占，失败的一方只返回错误，不能删除另一方的结果。
+    claimed_at = timezone.now()
+    claimed = OidcLogin.objects.filter(pk=row.pk, claimed_at__isnull=True, completed_at__isnull=True).update(
+        claimed_at=claimed_at
+    )
+    if not claimed:
+        return oidc.render_page("登录失败", "登录请求正在处理或已完成，请重新发起登录。", 400)
+    row.claimed_at = claimed_at
     try:
         if is_console:
             user = oauth.complete_console_login(provider, row, code)

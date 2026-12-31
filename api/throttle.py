@@ -11,6 +11,7 @@ Redis 不可用时节流 fail-closed，避免绕过登录/IP 限制（见 docs/d
 
 import hashlib
 import ipaddress
+import time
 
 from django.conf import settings
 from django.core.cache import cache
@@ -96,23 +97,34 @@ def client_ip(request):
 
 
 def blocked(scope, request, username):
+    limit = getattr(settings, "LOGIN_MAX_ATTEMPTS", 8)
+    if limit <= 0:
+        return False
     try:
-        return (cache.get(_key(scope, request, username)) or 0) >= settings.LOGIN_MAX_ATTEMPTS
+        return (cache.get(_key(scope, request, username)) or 0) >= limit
     except Exception:
         # 限流后端不可用时按“已封锁”处理，避免故障期间暴力尝试被放行。
         return True
 
 
-def fail(scope, request, username):
+def _increment(key, ttl):
+    """先 add 建立窗口，再 incr；键恰好过期时重试一次，避免丢失首次计数。"""
+    if cache.add(key, 1, ttl):
+        return 1
     try:
-        key = _key(scope, request, username)
-        if cache.add(key, 1, settings.LOGIN_LOCK_SECONDS):
+        return cache.incr(key)
+    except ValueError:
+        if cache.add(key, 1, ttl):
             return 1
         try:
             return cache.incr(key)
-        except ValueError:  # 过期后并发
-            cache.add(key, 1, settings.LOGIN_LOCK_SECONDS)
+        except ValueError:
             return 1
+
+
+def fail(scope, request, username):
+    try:
+        return _increment(_key(scope, request, username), settings.LOGIN_LOCK_SECONDS)
     except Exception:
         return 0
 
@@ -132,36 +144,45 @@ def _ip_key(scope, request):
 
 def ip_blocked(scope, request):
     """同一来源 IP 跨用户名尝试的登录失败计数。"""
+    limit = getattr(settings, "LOGIN_IP_MAX_ATTEMPTS", 30)
+    if limit <= 0:
+        return False
     try:
-        return (cache.get(_ip_key(scope, request)) or 0) >= getattr(settings, "LOGIN_IP_MAX_ATTEMPTS", 30)
+        return (cache.get(_ip_key(scope, request)) or 0) >= limit
     except Exception:
         return True
 
 
 def ip_fail(scope, request):
     try:
-        key = _ip_key(scope, request)
-        if cache.add(key, 1, settings.LOGIN_LOCK_SECONDS):
-            return 1
-        try:
-            return cache.incr(key)
-        except ValueError:
-            cache.add(key, 1, settings.LOGIN_LOCK_SECONDS)
-            return 1
+        return _increment(_ip_key(scope, request), settings.LOGIN_LOCK_SECONDS)
     except Exception:
         return 0
 
 
-def _rate_key(scope, request, extra=""):
+def _rate_key(scope, request, extra="", window=60, now=None):
+    """按固定时间桶生成键。
+
+    Django 的数据库缓存 ``incr()`` 会调用 ``set()``，把过期时间重置为缓存默认
+    TTL。若键不包含时间桶，只要请求持续到来，限流计数就永远不会清零。
+    """
     ip = _client_ip(request)
-    identity = "%s|%s|%s" % (scope, ip, extra)
+    timestamp = _now() if now is None else now
+    bucket = int(timestamp // max(1, int(window)))
+    identity = "%s|%s|%s|%s" % (scope, ip, bucket, extra)
     return RATE_KEY % hashlib.sha1(identity.encode("utf-8")).hexdigest()
+
+
+def _now():
+    return time.time()
 
 
 def too_many(scope, request, limit, window, extra=""):
     """固定窗口限流：达到上限返回 True。"""
+    if limit <= 0:
+        return False
     try:
-        return (cache.get(_rate_key(scope, request, extra)) or 0) >= limit
+        return (cache.get(_rate_key(scope, request, extra, window)) or 0) >= limit
     except Exception:
         return True
 
@@ -169,13 +190,6 @@ def too_many(scope, request, limit, window, extra=""):
 def hit(scope, request, window, extra=""):
     """记一次请求；窗口内首次写入时设置过期时间。"""
     try:
-        key = _rate_key(scope, request, extra)
-        if cache.add(key, 1, window):
-            return 1
-        try:
-            return cache.incr(key)
-        except ValueError:
-            cache.add(key, 1, window)
-            return 1
+        return _increment(_rate_key(scope, request, extra, window), window)
     except Exception:
         return 0

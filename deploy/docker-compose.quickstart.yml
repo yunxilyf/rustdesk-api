@@ -7,10 +7,26 @@
 #      Linux 宿主机还需：sudo chown -R 10001:10001 data webroot（Docker Desktop 可跳过）
 #   5. docker compose up -d
 services:
+  migrate:
+    image: ghcr.io/yunxilyf/rustdesk-api:1.2.6
+    entrypoint: ["python", "manage.py", "migrate", "--noinput"]
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Shanghai
+      - DEBUG=0
+      - SECRET_KEY=${SECRET_KEY:?请在 .env 中设置随机 SECRET_KEY}
+    volumes:
+      - ./data/db:/app/db
+    restart: "no"
+
   rustdesk-api:
-    image: ghcr.io/yunxilyf/rustdesk-api:1.2.5
+    image: ghcr.io/yunxilyf/rustdesk-api:1.2.6
     container_name: rustdeskapi
     restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
     ports:
       - "21114:21114"
     env_file:
@@ -22,6 +38,7 @@ services:
       - WEB_CONCURRENCY=2
       - WEB_THREADS=4
       - WEBCLIENT_AUTO_INSTALL=1
+      - RUN_MIGRATIONS=0
       # 不允许空值启动：.env 必须提供独立随机密钥
       - SECRET_KEY=${SECRET_KEY:?请在 .env 中设置随机 SECRET_KEY}
       # 网页远控 WebSocket 指向宿主机上的 hbbs/hbbr（Docker 网桥内用 host-gateway 解析）

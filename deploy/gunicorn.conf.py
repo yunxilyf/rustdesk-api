@@ -22,5 +22,7 @@ max_requests = 5000
 max_requests_jitter = 500
 
 accesslog = "-"
+# 默认的 %(r)s 会把查询串写进访问日志，OIDC 回调的 code/state 等不能落盘。
+access_log_format = '%(h)s %(l)s %(u)s %(t)s "%(m)s %(U)s %(H)s" %(s)s %(b)s "%(f)s" "%(a)s"'
 errorlog = "-"
 loglevel = os.environ.get("GUNICORN_LOGLEVEL", "info")

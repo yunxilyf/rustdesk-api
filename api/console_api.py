@@ -12,7 +12,6 @@ import json
 import os
 import re
 import urllib.request
-import uuid as uuidlib
 
 from django.conf import settings
 from django.contrib.auth import authenticate, update_session_auth_hash
@@ -22,18 +21,18 @@ from django.contrib.auth.password_validation import validate_password
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import OuterRef, Q, Subquery
+from django.db.models import Count, OuterRef, Q, Subquery
 from django.http import FileResponse, HttpResponse, JsonResponse
 from django.utils import timezone
 from django.utils.crypto import constant_time_compare
 from django.views.decorators.csrf import ensure_csrf_cookie
 
+from api import addressbook_service as ab_service
 from api import secret_store, throttle, views_pro
 from api.models_pro import (
     AddressBook,
     AddressBookMember,
     AddressBookPeer,
-    AddressBookTag,
     DeviceGroup,
     DeviceGroupPeer,
     OauthProvider,
@@ -222,7 +221,8 @@ def ab_json(ab, with_count=True):
         "updated_at": _fmt(ab.updated_at),
     }
     if with_count:
-        data["peer_count"] = ab.peers.count()
+        total = getattr(ab, "peer_total", None)
+        data["peer_count"] = total if total is not None else ab.peers.count()
     return data
 
 
@@ -257,7 +257,9 @@ def group_json(group):
         "name": group.name,
         "owner": group.owner.username if group.owner else "",
         "owner_id": group.owner_id,
-        "member_count": group.members.count(),
+        "member_count": getattr(group, "member_total", None)
+        if getattr(group, "member_total", None) is not None
+        else group.members.count(),
         "note": group.note,
     }
 
@@ -654,7 +656,7 @@ def _bind_device(user, rid):
 
 
 def _ensure_personal_ab(user):
-    return views_pro.ensure_personal_ab(user)
+    return ab_service.ensure_personal_ab(user)
 
 
 @admin_required_json
@@ -677,42 +679,34 @@ def device_owner(request, rid):
 
 # ---------------------------------------------------------------- 地址簿
 def _visible_abs(user):
-    qs = AddressBook.objects.all()
-    if not user.is_admin:
-        qs = qs.filter(Q(owner=user) | Q(members__user=user, rule__gt=0)).distinct()
-    return qs.order_by("is_personal", "-updated_at")
+    return ab_service.visible_abs(user)
 
 
 def _visible_rids(user):
     """当前用户可操作的 rid：名下设备 + 可见地址簿中的联系人。"""
-    if user.is_admin:
-        return None
-    rids = set(RustDeskPeer.objects.filter(uid=str(user.pk)).values_list("rid", flat=True))
-    ab_ids = _visible_abs(user).values_list("id", flat=True)
-    rids.update(AddressBookPeer.objects.filter(ab_id__in=ab_ids).values_list("rid", flat=True))
-    return rids
+    return ab_service.visible_rids(user)
 
 
 def _ab_for_read(user, guid):
-    ab = AddressBook.objects.filter(guid=guid).first()
-    if ab is None:
+    ab, status = ab_service.get_addressbook(user, guid, level=1)
+    if status == 404:
         return None, _fail("地址簿不存在", 404)
-    if views_pro._effective_permission(user, ab) < 1:
+    if status == 403:
         return None, _fail("无权限", 403)
     return ab, None
 
 
 def _ab_for_write(user, guid, level=2):
-    ab = AddressBook.objects.filter(guid=guid).first()
-    if ab is None:
+    ab, status = ab_service.get_addressbook(user, guid, level=level)
+    if status == 404:
         return None, _fail("地址簿不存在", 404)
-    if views_pro._effective_permission(user, ab) < level:
+    if status == 403:
         return None, _fail("无权限", 403)
     return ab, None
 
 
-def _ab_name_taken(name, exclude_guid=None):
-    qs = AddressBook.objects.filter(is_personal=False, name=name)
+def _ab_name_taken(name, owner, exclude_guid=None):
+    qs = AddressBook.objects.filter(is_personal=False, owner=owner, name=name)
     if exclude_guid:
         qs = qs.exclude(guid=exclude_guid)
     return qs.exists()
@@ -723,10 +717,11 @@ def addressbooks(request):
     user = request.console_user
     if request.method == "GET":
         _ensure_personal_ab(user)
+        books = _visible_abs(user).annotate(peer_total=Count("peers", distinct=True))
         return _paginate(
             request,
-            _visible_abs(user),
-            lambda ab: {**ab_json(ab), "permission": views_pro._effective_permission(user, ab)},
+            books,
+            lambda ab: {**ab_json(ab), "permission": ab_service.effective_permission(user, ab)},
         )
 
     if request.method == "POST":
@@ -737,17 +732,15 @@ def addressbooks(request):
             if owner is None:
                 return _fail("用户不存在", 404)
         name = (data.get("name") or "未命名地址簿")[:64]
-        if _ab_name_taken(name):
-            return _fail("地址簿名称已存在", 400)
-        ab = AddressBook.objects.create(
-            guid=uuidlib.uuid4().hex,
-            owner=owner,
-            name=name,
-            note=(data.get("note") or "")[:200],
-            # 0=私有 1=只读 2=读写 3=完全控制；越界值归一到合法范围。
-            rule=max(0, min(3, int(data.get("rule") or 0))),
-            is_personal=False,
-        )
+        try:
+            ab = ab_service.create_shared_ab(
+                owner,
+                name,
+                note=data.get("note") or "",
+                rule=data.get("rule") or 0,
+            )
+        except ab_service.AddressBookError as exc:
+            return _fail(exc.message, 400)
         return _ok(guid=ab.guid)
 
     return _fail("请求方式错误", 405)
@@ -772,9 +765,11 @@ def addressbook_detail(request, guid):
                 return _fail(
                     "个人地址簿的名称由客户端固定显示为「我的地址簿」，不能修改；如需自定义名称请新建共享地址簿", 400
                 )
-            if new_name != ab.name and _ab_name_taken(new_name, ab.guid):
-                return _fail("地址簿名称已存在", 400)
-            ab.name = new_name
+            if new_name != ab.name:
+                try:
+                    ab_service.rename_shared_ab(ab, new_name)
+                except ab_service.AddressBookError as exc:
+                    return _fail(exc.message, 400)
         if "note" in data:
             ab.note = (data.get("note") or "")[:200]
         if "rule" in data:
@@ -796,7 +791,7 @@ def ab_peers(request, guid):
     ab = AddressBook.objects.filter(guid=guid).first()
     if ab is None:
         return _fail("地址簿不存在", 404)
-    if views_pro._effective_permission(user, ab) < 1:
+    if ab_service.effective_permission(user, ab) < 1:
         return _fail("无权限", 403)
 
     if request.method == "GET":
@@ -812,7 +807,7 @@ def ab_peers(request, guid):
         dev_info = views_pro._device_info_map(request.console_user)
         return _paginate(request, qs, lambda p: ab_peer_json(p, dev_info.get(p.rid)))
 
-    if views_pro._effective_permission(user, ab) < 2:
+    if ab_service.effective_permission(user, ab) < 2:
         return _fail("无权限", 403)
 
     data = _json_body(request)
@@ -825,7 +820,7 @@ def ab_peers(request, guid):
             "username": (data.get("username") or "")[:64],
             "hostname": (data.get("hostname") or "")[:128],
             "platform": (data.get("platform") or "")[:64],
-            "tags": ",".join(data.get("tags") or [])[:255],
+            "tags": ab_service.prepare_peer_tags(ab, data.get("tags") or []),
             "note": (data.get("note") or "")[:200],
         }
         # 共享地址簿的连接密码（对应客户端「设置共享密码」）；个人簿不使用该字段。
@@ -860,7 +855,11 @@ def ab_peer_detail(request, guid, rid):
         if field in data:
             setattr(peer, field, (data.get(field) or "")[:limit])
     if "tags" in data:
-        peer.tags = ",".join(data.get("tags") or [])[:255]
+        with transaction.atomic():
+            peer.tags = ab_service.prepare_peer_tags(ab, data.get("tags") or [])
+            peer.save()
+            ab.save()
+        return _ok()
     peer.save()
     ab.save()
     return _ok()
@@ -872,12 +871,12 @@ def ab_tags(request, guid):
     ab = AddressBook.objects.filter(guid=guid).first()
     if ab is None:
         return _fail("地址簿不存在", 404)
-    if views_pro._effective_permission(user, ab) < 1:
+    if ab_service.effective_permission(user, ab) < 1:
         return _fail("无权限", 403)
     if request.method == "GET":
         return _paginate(request, ab.tags.all().order_by("name"), tag_json)
 
-    if views_pro._effective_permission(user, ab) < 2:
+    if ab_service.effective_permission(user, ab) < 2:
         return _fail("无权限", 403)
 
     data = _json_body(request)
@@ -885,12 +884,13 @@ def ab_tags(request, guid):
         name = (data.get("name") or "").strip()
         if not name:
             return _fail("标签名不能为空")
-        AddressBookTag.objects.update_or_create(
-            ab=ab, name=name[:64], defaults={"color": normalize_color(data.get("color"), name[:64])}
-        )
+        try:
+            ab_service.add_tag(ab, name[:64], data.get("color"))
+        except ab_service.AddressBookError as exc:
+            return _fail(exc.message, 400)
         return _ok()
     if request.method == "DELETE":
-        ab.tags.filter(name__in=data.get("names") or []).delete()
+        ab_service.delete_tags(ab, data.get("names") or [])
         return _ok()
     return _fail("请求方式错误", 405)
 
@@ -903,16 +903,16 @@ def ab_tag_detail(request, guid, name):
     ab, err = _ab_for_write(user, guid, level=2)
     if err:
         return err
-    tag = ab.tags.filter(name=name).first()
-    if tag is None:
-        return _fail("标签不存在", 404)
     data = _json_body(request)
     new_name = (data.get("new_name") or "").strip()
-    if new_name and new_name != name:
-        tag.name = new_name[:64]
-    if "color" in data:
-        tag.color = normalize_color(data.get("color"), tag.name)
-    tag.save()
+    try:
+        if new_name and new_name != name:
+            ab_service.rename_tag(ab, name, new_name[:64])
+            name = new_name[:64]
+        if "color" in data:
+            ab_service.update_tag_color(ab, name, data.get("color"))
+    except ab_service.AddressBookError as exc:
+        return _fail(exc.message, exc.status if exc.status != 409 else 400)
     return _ok()
 
 
@@ -984,7 +984,8 @@ def _visible_groups(user):
 def groups(request):
     user = request.console_user
     if request.method == "GET":
-        return _paginate(request, _visible_groups(user), group_json)
+        groups_qs = _visible_groups(user).annotate(member_total=Count("members", distinct=True))
+        return _paginate(request, groups_qs, group_json)
     if request.method == "POST":
         data = _json_body(request)
         name = (data.get("name") or "").strip()
@@ -993,14 +994,10 @@ def groups(request):
         owner = user
         if user.is_admin and data.get("owner_id"):
             owner = UserProfile.objects.filter(id=data.get("owner_id")).first()
-        if DeviceGroup.objects.filter(owner=owner, name=name[:64]).exists():
-            return _fail("分组名称已存在", 400)
-        group = DeviceGroup.objects.create(
-            guid=uuidlib.uuid4().hex,
-            owner=owner,
-            name=name[:64],
-            note=(data.get("note") or "")[:200],
-        )
+        try:
+            group = ab_service.create_group(owner, name[:64], note=data.get("note") or "")
+        except ab_service.AddressBookError as exc:
+            return _fail(exc.message, 400)
         return _ok(guid=group.guid)
     return _fail("请求方式错误", 405)
 
@@ -1024,9 +1021,11 @@ def group_detail(request, guid):
             name = (data.get("name") or "").strip()
             if not name:
                 return _fail("分组名称不能为空")
-            if name[:64] != group.name and DeviceGroup.objects.filter(owner=group.owner, name=name[:64]).exists():
-                return _fail("分组名称已存在", 400)
-            group.name = name[:64]
+            if name[:64] != group.name:
+                try:
+                    ab_service.rename_group(group, name[:64])
+                except ab_service.AddressBookError as exc:
+                    return _fail(exc.message, 400)
         if "note" in data:
             group.note = (data.get("note") or "")[:200]
         group.save()
@@ -1049,15 +1048,26 @@ def group_members(request, guid):
     if not user.is_admin and group.owner_id != user.id:
         return _fail("无权限", 403)
     if request.method == "GET":
+        members = list(group.members.all())
+        rids = [member.rid for member in members]
+        peer_map = {}
+        if rids:
+            ab_ids = _visible_abs(user).values_list("id", flat=True)
+            peers_qs = (
+                AddressBookPeer.objects.filter(ab_id__in=ab_ids, rid__in=rids)
+                .order_by("id")
+                .values("rid", "alias", "hostname")
+            )
+            for row in peers_qs:
+                peer_map.setdefault(row["rid"], row)
         rows = []
-        ab_ids = _visible_abs(user).values_list("id", flat=True)
-        for member in group.members.all():
-            peer = AddressBookPeer.objects.filter(ab_id__in=ab_ids, rid=member.rid).order_by("id").first()
+        for member in members:
+            peer = peer_map.get(member.rid)
             rows.append(
                 {
                     "rid": member.rid,
-                    "alias": (peer.alias if peer else "") or "",
-                    "hostname": (peer.hostname if peer else "") or "",
+                    "alias": (peer["alias"] if peer else "") or "",
+                    "hostname": (peer["hostname"] if peer else "") or "",
                 }
             )
         return JsonResponse({"total": len(rows), "list": rows})
@@ -1226,7 +1236,7 @@ def stats(request):
         file_qs = file_qs.filter(Q(remote_id__in=rids) | Q(user_id__in=rids))
 
     today = timezone.now().replace(hour=0, minute=0, second=0, microsecond=0)
-    peer_count = sum(ab.peers.count() for ab in ab_qs)
+    peer_count = AddressBookPeer.objects.filter(ab_id__in=ab_qs.values("id")).count()
     return JsonResponse(
         {
             "devices": {
