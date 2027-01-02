@@ -144,7 +144,22 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         _validate_url(newurl, resolve=True)
+        if _url_origin(newurl) != _url_origin(req.full_url):
+            # urllib 默认把除 Content-Length/Content-Type 外的头原样带给新地址，
+            # 跨源跳转必须剥掉 Authorization，且不再重放带凭据的请求体。
+            for store in (req.headers, req.unredirected_hdrs):
+                for key in [k for k in store if k.lower() == "authorization"]:
+                    del store[key]
+            if code in (307, 308) and req.data is not None:
+                return None
         return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _url_origin(url):
+    parts = urllib.parse.urlsplit(url)
+    scheme = (parts.scheme or "").lower()
+    port = parts.port or (443 if scheme == "https" else 80)
+    return (scheme, (parts.hostname or "").lower(), port)
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
@@ -192,7 +207,9 @@ def _http_json(url, data=None, headers=None):
             raw = content.decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
         detail = exc.read(1024).decode("utf-8", "replace")[:300]
-        raise OidcError("OIDC 请求失败：HTTP {} {}".format(exc.code, detail)) from exc
+        # 上游错误正文只记录在服务端日志，不回显给浏览器。
+        logger.warning("OIDC upstream HTTP %s: %s", exc.code, detail)
+        raise OidcError("OIDC 请求失败：HTTP {}".format(exc.code)) from exc
     except OidcError:
         raise
     except Exception as exc:  # noqa: BLE001 - 网络错误统一转成可展示的 OidcError
@@ -362,6 +379,11 @@ def _verify_id_token(cfg, token, nonce, meta):
     audiences = audience if isinstance(audience, list) else [audience]
     if cfg.get("client_id") not in audiences:
         raise OidcError("ID Token 的 audience 不匹配")
+    azp = claims.get("azp")
+    if azp is not None and str(azp) != cfg.get("client_id"):
+        raise OidcError("ID Token 的 azp 不匹配")
+    if len({str(a) for a in audiences}) > 1 and azp is None:
+        raise OidcError("ID Token 缺少 azp")
     now = int(time.time())
     try:
         expires = int(claims.get("exp"))
@@ -369,6 +391,13 @@ def _verify_id_token(cfg, token, nonce, meta):
         raise OidcError("ID Token 缺少过期时间") from exc
     if expires < now - JWT_LEEWAY_SECONDS:
         raise OidcError("ID Token 已过期")
+    not_before = claims.get("nbf")
+    if not_before is not None:
+        try:
+            if int(not_before) > now + JWT_LEEWAY_SECONDS:
+                raise OidcError("ID Token 尚未生效")
+        except (TypeError, ValueError) as exc:
+            raise OidcError("ID Token 生效时间非法") from exc
     issued = claims.get("iat")
     if issued is not None:
         try:

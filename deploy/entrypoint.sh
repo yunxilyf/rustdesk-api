@@ -98,6 +98,7 @@ python - <<'PY'
 import os
 import re
 import sys
+import ipaddress
 
 def valid_port(name, val):
     if not re.fullmatch(r"[0-9]{1,5}", val) or not (1 <= int(val) <= 65535):
@@ -115,6 +116,29 @@ def valid_path(name, val):
     return val
 
 behind_proxy = os.environ.get("BEHIND_PROXY", "").strip().lower() in ("1", "true", "yes", "on")
+DEFAULT_TRUSTED_PROXY = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1/128", "fc00::/7"]
+
+def trusted_proxy_geo():
+    """TRUSTED_PROXY_CIDRS 同时决定内层 nginx 采信哪个来源的 X-Forwarded-Proto（外置代理填它的地址）。"""
+    raw = os.environ.get("TRUSTED_PROXY_CIDRS", "").strip()
+    items = [x.strip() for x in raw.split(",") if x.strip()] if raw else list(DEFAULT_TRUSTED_PROXY)
+    if not items:
+        items = list(DEFAULT_TRUSTED_PROXY)
+    lines = []
+    trust_any = False
+    for item in items:
+        try:
+            net = ipaddress.ip_network(item, strict=False)
+        except ValueError:
+            sys.exit(f"[entrypoint] 非法的 TRUSTED_PROXY_CIDRS 条目：{item!r}（需为 IP 或 CIDR）")
+        if net.prefixlen == 0:
+            trust_any = True
+            continue
+        lines.append(f"    {net} 1;")
+    if trust_any:
+        lines = ["    0.0.0.0/0 1;", "    ::/0 1;"]
+    return "\n".join(lines)
+
 tpl = open("/app/deploy/nginx.conf.template", encoding="utf-8").read()
 values = {
     "__APP_PORT__": valid_port("PORT", os.environ.get("PORT", "21114").strip()),
@@ -123,7 +147,8 @@ values = {
     "__HBBS_WS__": valid_hostport("HBBS_WS", os.environ.get("HBBS_WS", "127.0.0.1:21118").strip()),
     "__HBBR_WS__": valid_hostport("HBBR_WS", os.environ.get("HBBR_WS", "127.0.0.1:21119").strip()),
     "__XFF_VALUE__": "$proxy_add_x_forwarded_for" if behind_proxy else "$remote_addr",
-    "__PROTO_DEFAULT__": "$http_x_forwarded_proto" if behind_proxy else "$scheme",
+    "__PROTO_DEFAULT__": "$rd_outer_proto" if behind_proxy else "$scheme",
+    "__TRUSTED_PROXY_GEO__": trusted_proxy_geo(),
 }
 for key, value in values.items():
     tpl = tpl.replace(key, value)

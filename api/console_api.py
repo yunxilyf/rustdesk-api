@@ -12,6 +12,7 @@ import json
 import os
 import re
 import urllib.request
+from pathlib import Path
 
 from django.conf import settings
 from django.contrib.auth import authenticate, update_session_auth_hash
@@ -25,10 +26,11 @@ from django.db.models import Count, OuterRef, Q, Subquery
 from django.http import FileResponse, HttpResponse, JsonResponse
 from django.utils import timezone
 from django.utils.crypto import constant_time_compare
+from django.utils.dateparse import parse_date, parse_datetime
 from django.views.decorators.csrf import ensure_csrf_cookie
 
 from api import addressbook_service as ab_service
-from api import secret_store, throttle, views_pro
+from api import jsonutil, secret_store, throttle, views_pro
 from api.models_pro import (
     AddressBook,
     AddressBookMember,
@@ -65,13 +67,57 @@ ONLINE_SECONDS = getattr(settings, "DEVICE_ONLINE_SECONDS", 300)
 
 # ---------------------------------------------------------------- 基础工具
 def _json_body(request):
+    # 统一走 jsonutil：NaN/Infinity、未配对代理项、过深嵌套一律当非法（与 Rust 侧 serde_json 一致），
+    # 非对象同样退化为空 body。
     if not request.body:
         return {}
+    data = jsonutil.parse_object(request.body)
+    return data if data is not None else {}
+
+
+def _strict_text(value):
+    """非字符串的文本字段按参数错误处理（对齐 Rust 的 or_empty_strict），而不是 [:n] 直接 TypeError。"""
+    if value is None or isinstance(value, str):
+        return value or ""
+    if not value:
+        return ""
+    return None
+
+
+def _rule_value(raw):
+    """地址簿共享规则 0..3：空/假值视为 0，真值必须是能转成整数的值，否则返回 None（参数错误）。"""
+    if not raw:
+        return 0
+    value = jsonutil.py_int(raw)
+    if value is None:
+        return None
+    return max(0, min(3, value))
+
+
+def _log_bound(text, end_of_day=False):
+    """解析日志筛选的起止时间；解析不了就返回 None，等同不筛选（Django 直接拿去 filter 会抛 ValidationError）。"""
+    text = (text or "").strip()
+    if not text:
+        return None
+    value = None
     try:
-        data = json.loads(request.body.decode("utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+        value = parse_datetime(text)
+    except ValueError:
+        value = None
+    if value is not None:
+        if timezone.is_aware(value):
+            value = value.astimezone(datetime.timezone(datetime.timedelta(hours=8))).replace(tzinfo=None)
+        return value
+    day = None
+    try:
+        day = parse_date(text)
+    except ValueError:
+        day = None
+    if day is None:
+        return None
+    if end_of_day:
+        return datetime.datetime(day.year, day.month, day.day, 23, 59, 59)
+    return datetime.datetime(day.year, day.month, day.day)
 
 
 def _fail(msg, status=400, field=None):
@@ -137,7 +183,8 @@ def _page_params(request):
         size = int(request.GET.get("pageSize", 20))
     except Exception:
         size = 20
-    current = max(current, 1)
+    # 页码封顶 1e9：再大时 OFFSET 会超出 SQLite 的 64 位整数（Rust 侧饱和到 i64::MAX 后也是空页）。
+    current = min(max(current, 1), 1_000_000_000)
     size = min(max(size, 1), 200)
     return current, size
 
@@ -318,6 +365,12 @@ def setup(request):
         user = UserProfile.objects.create_superuser(username=username, password=password)
         user.display_name = display_name
         user.save(update_fields=["display_name"])
+    # 初始化已完成：立刻删除部署密钥文件并移出环境，不再保留可用凭据。
+    try:
+        (Path(settings.DATA_DIR) / "setup_token").unlink(missing_ok=True)
+    except OSError:
+        pass
+    os.environ.pop("WEB_SETUP_TOKEN", None)
     auth_login(request, user)
     return JsonResponse({"ok": True, "user": user_json(user)})
 
@@ -363,8 +416,8 @@ def console_login(request):
     if request.method != "POST":
         return _fail("请求方式错误", 405)
     data = _json_body(request)
-    username = (data.get("username") or "").strip()
-    password = data.get("password") or ""
+    username = jsonutil.as_text(data.get("username")).strip()
+    password = jsonutil.as_text(data.get("password"))
     if not username or not password:
         return _fail("请输入用户名和密码")
     if throttle.blocked("console", request, username) or throttle.ip_blocked("console", request):
@@ -419,13 +472,19 @@ def _update_own_profile(request, user):
         return _fail("请求体格式错误")
     fields = []
     if "display_name" in data:
-        name = (data.get("display_name") or "").strip()
+        name = _strict_text(data.get("display_name"))
+        if name is None:
+            return _fail("参数错误")
+        name = name.strip()
         if len(name) > 64:
             return _fail("显示名最多 64 个字符")
         user.display_name = name or user.username
         fields.append("display_name")
     if "email" in data:
-        email = (data.get("email") or "").strip()
+        email = _strict_text(data.get("email"))
+        if email is None:
+            return _fail("参数错误")
+        email = email.strip()
         if email:
             if len(email) > 254 or "@" not in email:
                 return _fail("邮箱格式不正确")
@@ -505,9 +564,9 @@ def console_password(request):
         return _fail("请求方式错误", 405)
     data = _json_body(request)
     user = request.console_user
-    if not user.check_password(data.get("old") or ""):
+    if not user.check_password(jsonutil.as_text(data.get("old"))):
         return _fail("原密码错误")
-    new = data.get("password") or ""
+    new = jsonutil.as_text(data.get("password"))
     if len(new) < 8:
         return _fail("新密码至少 8 位")
     problem = password_problem(new, user)
@@ -535,8 +594,8 @@ def users(request):
 
     if request.method == "POST":
         data = _json_body(request)
-        username = (data.get("username") or "").strip()
-        password = data.get("password") or ""
+        username = jsonutil.as_text(data.get("username")).strip()
+        password = jsonutil.as_text(data.get("password"))
         if len(username) < 3:
             return _fail("用户名至少 3 位")
         if len(password) < 8:
@@ -548,9 +607,9 @@ def users(request):
             return _fail("用户名已存在")
         user = UserProfile(
             username=username,
-            display_name=data.get("display_name") or "",
-            email=data.get("email") or "",
-            note=data.get("note") or "",
+            display_name=jsonutil.as_text(data.get("display_name")),
+            email=jsonutil.as_text(data.get("email")),
+            note=jsonutil.as_text(data.get("note")),
             is_admin=bool(data.get("is_admin")),
             is_active=bool(data.get("is_active", True)),
         )
@@ -572,9 +631,9 @@ def user_detail(request, uid):
 
     if request.method == "PUT":
         data = _json_body(request)
-        user.display_name = data.get("display_name", user.display_name) or ""
-        user.email = data.get("email", user.email) or ""
-        user.note = data.get("note", user.note) or ""
+        user.display_name = jsonutil.as_text(data.get("display_name", user.display_name))
+        user.email = jsonutil.as_text(data.get("email", user.email))
+        user.note = jsonutil.as_text(data.get("note", user.note))
         if "is_admin" in data:
             if user.id == request.console_user.id and not data.get("is_admin"):
                 return _fail("不能取消自己的管理员权限")
@@ -584,7 +643,7 @@ def user_detail(request, uid):
             if user.id == request.console_user.id and not data.get("is_active"):
                 return _fail("不能禁用自己的账号")
             user.is_active = bool(data.get("is_active"))
-        password = data.get("password") or ""
+        password = jsonutil.as_text(data.get("password"))
         if password:
             if len(password) < 8:
                 return _fail("密码至少 8 位")
@@ -670,7 +729,8 @@ def device_owner(request, rid):
         RustDeskPeer.objects.filter(rid=rid).delete()
         RustDeskToken.objects.filter(rid=rid).delete()
         return _ok()
-    target = UserProfile.objects.filter(id=uid).first()
+    uid = jsonutil.py_int(uid)
+    target = UserProfile.objects.filter(id=uid).first() if uid is not None else None
     if target is None:
         return _fail("用户不存在", 404)
     _bind_device(target, rid)
@@ -728,16 +788,22 @@ def addressbooks(request):
         data = _json_body(request)
         owner = user
         if user.is_admin and data.get("owner_id"):
-            owner = UserProfile.objects.filter(id=data.get("owner_id")).first()
+            owner_id = jsonutil.py_int(data.get("owner_id"))
+            owner = UserProfile.objects.filter(id=owner_id).first() if owner_id is not None else None
             if owner is None:
                 return _fail("用户不存在", 404)
-        name = (data.get("name") or "未命名地址簿")[:64]
+        raw_name = _strict_text(data.get("name"))
+        note = _strict_text(data.get("note"))
+        rule = _rule_value(data.get("rule"))
+        if raw_name is None or note is None or rule is None:
+            return _fail("参数错误")
+        name = (raw_name or "未命名地址簿")[:64]
         try:
             ab = ab_service.create_shared_ab(
                 owner,
                 name,
-                note=data.get("note") or "",
-                rule=data.get("rule") or 0,
+                note=note[:200],
+                rule=rule,
             )
         except ab_service.AddressBookError as exc:
             return _fail(exc.message, 400)
@@ -760,7 +826,10 @@ def addressbook_detail(request, guid):
     if request.method == "PUT":
         data = _json_body(request)
         if "name" in data:
-            new_name = (data.get("name") or ab.name)[:64]
+            cand = _strict_text(data.get("name"))
+            if cand is None:
+                return _fail("参数错误")
+            new_name = (cand or ab.name)[:64]
             if ab.is_personal and new_name != ab.name:
                 return _fail(
                     "个人地址簿的名称由客户端固定显示为「我的地址簿」，不能修改；如需自定义名称请新建共享地址簿", 400
@@ -771,10 +840,16 @@ def addressbook_detail(request, guid):
                 except ab_service.AddressBookError as exc:
                     return _fail(exc.message, 400)
         if "note" in data:
-            ab.note = (data.get("note") or "")[:200]
+            note = _strict_text(data.get("note"))
+            if note is None:
+                return _fail("参数错误")
+            ab.note = note[:200]
         if "rule" in data:
             # 0=私有 1=只读 2=读写 3=完全控制；越界值归一到合法范围。
-            ab.rule = max(0, min(3, int(data.get("rule") or 0)))
+            rule = _rule_value(data.get("rule"))
+            if rule is None:
+                return _fail("参数错误")
+            ab.rule = rule
         ab.save()
         return _ok()
     if request.method == "DELETE":
@@ -812,26 +887,28 @@ def ab_peers(request, guid):
 
     data = _json_body(request)
     if request.method == "POST":
-        rid = (data.get("id") or data.get("rid") or "").strip()
+        rid = (jsonutil.as_text(data.get("id")) or jsonutil.as_text(data.get("rid"))).strip()
         if not rid:
             return _fail("缺少设备 ID")
         defaults = {
-            "alias": (data.get("alias") or "")[:128],
-            "username": (data.get("username") or "")[:64],
-            "hostname": (data.get("hostname") or "")[:128],
-            "platform": (data.get("platform") or "")[:64],
+            "alias": jsonutil.as_text(data.get("alias"))[:128],
+            "username": jsonutil.as_text(data.get("username"))[:64],
+            "hostname": jsonutil.as_text(data.get("hostname"))[:128],
+            "platform": jsonutil.as_text(data.get("platform"))[:64],
             "tags": ab_service.prepare_peer_tags(ab, data.get("tags") or []),
-            "note": (data.get("note") or "")[:200],
+            "note": jsonutil.as_text(data.get("note"))[:200],
         }
         # 共享地址簿的连接密码（对应客户端「设置共享密码」）；个人簿不使用该字段。
         if "password" in data and not ab.is_personal:
-            defaults["password"] = secret_store.encrypt_secret((data.get("password") or "")[:128])
+            defaults["password"] = secret_store.encrypt_secret(jsonutil.as_text(data.get("password"))[:128])
         AddressBookPeer.objects.update_or_create(ab=ab, rid=rid, defaults=defaults)
         ab.save()  # 刷新 updated_at
         return _ok()
 
     if request.method == "DELETE":
         ids = data.get("ids") or []
+        if not isinstance(ids, list):
+            ids = []
         ab.peers.filter(rid__in=ids).delete()
         ab.save()
         return _ok()
@@ -853,7 +930,7 @@ def ab_peer_detail(request, guid, rid):
     data = _json_body(request)
     for field, limit in (("alias", 128), ("username", 64), ("hostname", 128), ("platform", 64), ("note", 200)):
         if field in data:
-            setattr(peer, field, (data.get(field) or "")[:limit])
+            setattr(peer, field, jsonutil.as_text(data.get(field))[:limit])
     if "tags" in data:
         with transaction.atomic():
             peer.tags = ab_service.prepare_peer_tags(ab, data.get("tags") or [])
@@ -881,7 +958,7 @@ def ab_tags(request, guid):
 
     data = _json_body(request)
     if request.method == "POST":
-        name = (data.get("name") or "").strip()
+        name = jsonutil.as_text(data.get("name")).strip()
         if not name:
             return _fail("标签名不能为空")
         try:
@@ -890,7 +967,10 @@ def ab_tags(request, guid):
             return _fail(exc.message, 400)
         return _ok()
     if request.method == "DELETE":
-        ab_service.delete_tags(ab, data.get("names") or [])
+        names = data.get("names") or []
+        if not isinstance(names, list):
+            names = []
+        ab_service.delete_tags(ab, names)
         return _ok()
     return _fail("请求方式错误", 405)
 
@@ -904,7 +984,7 @@ def ab_tag_detail(request, guid, name):
     if err:
         return err
     data = _json_body(request)
-    new_name = (data.get("new_name") or "").strip()
+    new_name = jsonutil.as_text(data.get("new_name")).strip()
     try:
         if new_name and new_name != name:
             ab_service.rename_tag(ab, name, new_name[:64])
@@ -918,7 +998,7 @@ def ab_tag_detail(request, guid, name):
 
 @login_required_json
 def ab_members(request, guid):
-    """共享地址簿成员管理；只有 owner / 管理员可以查看与修改。"""
+    """共享地址簿成员管理；需要有效权限为完全控制（owner、管理员，或被授予 permission=3 的成员）。"""
     user = request.console_user
     ab, err = _ab_for_write(user, guid, level=3)
     if err:
@@ -988,14 +1068,15 @@ def groups(request):
         return _paginate(request, groups_qs, group_json)
     if request.method == "POST":
         data = _json_body(request)
-        name = (data.get("name") or "").strip()
+        name = jsonutil.as_text(data.get("name")).strip()
         if not name:
             return _fail("分组名称不能为空")
         owner = user
         if user.is_admin and data.get("owner_id"):
-            owner = UserProfile.objects.filter(id=data.get("owner_id")).first()
+            owner_id = jsonutil.py_int(data.get("owner_id"))
+            owner = UserProfile.objects.filter(id=owner_id).first() if owner_id is not None else None
         try:
-            group = ab_service.create_group(owner, name[:64], note=data.get("note") or "")
+            group = ab_service.create_group(owner, name[:64], note=jsonutil.as_text(data.get("note"))[:200])
         except ab_service.AddressBookError as exc:
             return _fail(exc.message, 400)
         return _ok(guid=group.guid)
@@ -1018,7 +1099,7 @@ def group_detail(request, guid):
     if request.method == "PUT":
         data = _json_body(request)
         if "name" in data:
-            name = (data.get("name") or "").strip()
+            name = jsonutil.as_text(data.get("name")).strip()
             if not name:
                 return _fail("分组名称不能为空")
             if name[:64] != group.name:
@@ -1027,7 +1108,7 @@ def group_detail(request, guid):
                 except ab_service.AddressBookError as exc:
                     return _fail(exc.message, 400)
         if "note" in data:
-            group.note = (data.get("note") or "")[:200]
+            group.note = jsonutil.as_text(data.get("note"))[:200]
         group.save()
         return _ok()
     if request.method == "DELETE":
@@ -1109,12 +1190,12 @@ def conn_logs(request):
             | Q(rid__icontains=keyword)
             | Q(note__icontains=keyword)
         )
-    start = (request.GET.get("start") or "").strip()
-    end = (request.GET.get("end") or "").strip()
-    if start:
-        qs = qs.filter(conn_start__gte=start)
-    if end:
-        qs = qs.filter(conn_start__lte=end + " 23:59:59")
+    start_at = _log_bound(request.GET.get("start"))
+    end_at = _log_bound(request.GET.get("end"), end_of_day=True)
+    if start_at is not None:
+        qs = qs.filter(conn_start__gte=start_at)
+    if end_at is not None:
+        qs = qs.filter(conn_start__lte=end_at)
     qs = qs.order_by("-conn_start")
 
     # 日志页每页最多 200 条，只为当前页涉及的 RID 查一次展示信息。

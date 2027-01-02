@@ -82,6 +82,8 @@ HEARTBEAT_DEVICE_TOUCH_SECONDS = env_int("HEARTBEAT_DEVICE_TOUCH_SECONDS", 120)
 # 携带有效令牌的请求会在剩余不足 HEARTBEAT_TOKEN_REFRESH_SECONDS 时续期。
 TOKEN_TTL_SECONDS = env_int("TOKEN_TTL_SECONDS", 30 * 24 * 3600)
 HEARTBEAT_TOKEN_REFRESH_SECONDS = env_int("HEARTBEAT_TOKEN_REFRESH_SECONDS", 24 * 3600)
+# 令牌绝对有效期（秒，自签发起算）：滑动续期不会超过该上限，到期必须重新登录。0 表示不限制。
+TOKEN_ABSOLUTE_TTL_SECONDS = env_int("TOKEN_ABSOLUTE_TTL_SECONDS", 90 * 24 * 3600)
 # 旧版 32 位令牌的过渡期：首次使用后最多再保留这么多秒，到期后必须重新登录。
 # 注册/初始化的防滥用阈值（每个来源 IP，每小时）。
 REGISTER_MAX_PER_HOUR = env_int("REGISTER_MAX_PER_HOUR", 10)
@@ -184,6 +186,8 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
+    # 必须在 SecurityMiddleware 之前：不可信对端的 X-Forwarded-Proto 在读 request.is_secure() 前剔除。
+    "api.security_middleware.TrustedProxyProtoMiddleware",
     "django.middleware.security.SecurityMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.locale.LocaleMiddleware",

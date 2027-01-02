@@ -107,6 +107,8 @@ class RustDesDevice(models.Model):
         verbose_name_plural = _("设备列表")
         indexes = [
             models.Index(fields=["rid", "uuid"], name="idx_device_rid_uuid"),
+            # 控制台设备列表/统计按 rid 取最新一条（ORDER BY update_time DESC, id DESC LIMIT 1）
+            models.Index(fields=["rid", "update_time", "id"], name="idx_device_rid_update_time"),
         ]
 
 

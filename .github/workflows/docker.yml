@@ -55,11 +55,12 @@ jobs:
         run: |
           set -euo pipefail
           SECRET="$(python3 -c 'import secrets; print(secrets.token_urlsafe(50))')"
+          RKEY="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
           docker run -d --name rd-ci-smoke \
             -p 127.0.0.1:21299:21114 \
             -e "SECRET_KEY=${SECRET}" \
             -e "ALLOWED_HOSTS=127.0.0.1,localhost" \
-            -e "RUSTDESK_KEY=CI_SMOKE_KEY_DO_NOT_LEAK" \
+            -e "RUSTDESK_KEY=${RKEY}" \
             rustdesk-api:ci-smoke
           for i in $(seq 1 40); do
             if curl -sf http://127.0.0.1:21299/api/health > /dev/null; then break; fi

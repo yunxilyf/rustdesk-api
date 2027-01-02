@@ -2,7 +2,18 @@
 # 占位符由 entrypoint.sh 校验并渲染：
 #   __APP_PORT__ / __API_PORT__ / __WEBROOT__ / __HBBS_WS__ / __HBBR_WS__
 #   __XFF_VALUE__（BEHIND_PROXY=1 时 $proxy_add_x_forwarded_for，否则 $remote_addr）
-#   __PROTO_DEFAULT__（BEHIND_PROXY=1 时 $http_x_forwarded_proto，否则 $scheme）
+#   __PROTO_DEFAULT__（BEHIND_PROXY=1 时 $rd_outer_proto，否则 $scheme）
+# 只有直连对端是可信代理（回环/私网，即外层反向代理）时才透传它给的 X-Forwarded-Proto；
+# 直接访问 21114 的公网客户端自报 https 一律按本层 $scheme 判定。
+geo $rd_trusted_outer {
+    default 0;
+__TRUSTED_PROXY_GEO__
+}
+map "$rd_trusted_outer:$http_x_forwarded_proto" $rd_outer_proto {
+    default $scheme;
+    "1:https" https;
+    "1:http" http;
+}
 map $http_x_forwarded_proto $rd_forwarded_proto {
     default __PROTO_DEFAULT__;
     ""      $scheme;
@@ -120,6 +131,26 @@ server {
     }
 
     # 网页远控静态站点：逐请求校验真实控制台 Session，注销/禁用账号立即失效
+    # 字体目录：文件名带内容哈希且体积大（中文 Noto Sans SC 约 10 MB），允许浏览器长期缓存；
+    # 前端还会预载它，避免每次刷新重新下载导致文字长时间显示为方块。
+    location /web/fonts/ {
+        auth_request /_web_auth;
+        error_page 401 = @web_login_redirect;
+        root __WEBROOT__;
+        try_files $uri =404;
+        types {
+            font/ttf ttf;
+            font/otf otf;
+            font/woff woff;
+            font/woff2 woff2;
+        }
+        add_header Cache-Control "public, max-age=31536000, immutable";
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "same-origin" always;
+        add_header X-Frame-Options "SAMEORIGIN" always;
+        add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' wss: ws: https://fonts.gstatic.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'; form-action 'self'" always;
+    }
+
     location /web/ {
         auth_request /_web_auth;
         error_page 401 = @web_login_redirect;

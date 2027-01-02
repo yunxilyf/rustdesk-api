@@ -3,7 +3,7 @@
 set -euo pipefail
 
 WEBROOT="${1:-/opt/rustdesk-api/webroot}"
-PKG="${2:-$(cd "$(dirname "$0")" && pwd)/web/rustdesk-web-1.5.3.tar.gz}"
+PKG="${2:-$(cd "$(dirname "$0")" && pwd)/web/rustdesk-web-1.5.5.tar.gz}"
 
 [[ -f "$PKG" ]] || { echo "找不到安装包：$PKG" >&2; exit 1; }
 [[ -f "$PKG.sha256" ]] || { echo "找不到校验文件：$PKG.sha256" >&2; exit 1; }

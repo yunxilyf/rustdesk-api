@@ -29,7 +29,7 @@ rustdesk-api-server.exe
   RustDesk API Server 已启动
   控制台（本机）：  http://127.0.0.1:21114/console/
   控制台（局域网）：http://192.168.1.20:21114/console/
-  网页远控：        http://192.168.1.20:21114/web/（登录后自动进入）
+  网页远控：        http://127.0.0.1:21114/web/（需先登录控制台）
   健康检查：        http://127.0.0.1:21114/api/health
   数据目录：        /path/to/rustdesk-api-server/data
   按 Ctrl+C 停止服务
@@ -88,17 +88,17 @@ PORT=8080 ./rustdesk-api-server
 
 ## 安全提示
 
-- 首次初始化控制台需要终端打印的「初始化密钥」；密钥保存在 `data/setup_token`（权限 0600），初始化完成后程序会自动删除该文件。
+- 首次初始化控制台需要「初始化密钥」：首次启动时保存在 `data/setup_token`（权限 0600），终端只显示该文件路径、不打印明文；初始化完成后程序会自动删除该文件。
 - 程序默认监听 `0.0.0.0` 以便局域网客户端连接；如果要暴露到公网，请放在 HTTPS 反向代理之后，并设置 `HTTPS=1`、`BEHIND_PROXY=1`，把 `ALLOWED_HOSTS` 限制为实际域名。
 - `data/` 目录包含数据库与日志；`secrets/` 目录包含 `secret_key` 与 `encryption_key`，请分别限制目录权限。不要将两个目录打包到同一份可下载备份中。
-- 默认使用 SQLite，适合单机 / 小团队；多实例部署请改用 PostgreSQL（见 `docs/deployment.md`）。
+- 默认使用 SQLite，适合单机 / 小团队；多实例部署请改用 PostgreSQL（见 `docs/deployment.md`；仅 Python 版支持 PostgreSQL，Rust 版只有 SQLite）。
 
 ## 备份与升级
 
 - 备份：停止程序后复制整个 `data/` 目录；另外将 `secrets/`（或 `SECRET_KEY`、`SECRET_ENCRYPTION_KEY` 环境变量）单独加密备份。只用 `data/` 恢复时仍可启动，但 OAuth/OIDC 已保存密钥与 OIDC 令牌需要重新录入/登录。
-- 升级：下载新版本可执行文件覆盖旧的，保留 `data/` 与 `secrets/`；启动时会自动执行数据库迁移。
+- 升级：下载新版本可执行文件覆盖旧的，保留 `data/` 与 `secrets/`；Python 版启动时自动执行数据库迁移，Rust 版只在空库时建表、并自动补建索引与会话表（结构升级见 `docs/rust_rewrite_plan.md`）。
 
 ## 说明
 
-- 打包版使用 SQLite，适合单机 / 小团队；设备规模较大时建议改用 Docker + PostgreSQL（见仓库 `docs/deployment.md`）。
+- 打包版使用 SQLite，适合单机 / 小团队；设备规模较大时建议改用 Docker + PostgreSQL（见仓库 `docs/deployment.md`；仅 Python 版，Rust 版只有 SQLite）。
 - 如果需要开机自启，Linux 可用 systemd，Windows 可用「任务计划程序」触发这个可执行文件。

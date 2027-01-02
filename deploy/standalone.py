@@ -152,7 +152,28 @@ def _ensure_webclient(home: Path, data_dir: Path) -> Path:
     return web_root
 
 
+def _read_old_keys(path: Path) -> list[str]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def _append_old_key(path: Path, key: str) -> None:
+    if key in _read_old_keys(path):
+        return
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as handle:
+            handle.write(key + "\n")
+    except OSError as exc:
+        logger.warning("failed to persist encryption old key: %s", exc)
+
+
 def _prepare_environment(home: Path) -> Path:
+    # 目录、密钥与库文件仅属主可读写（数据库含会话密钥，secrets 含主密钥）。
+    os.umask(0o077)
     # 先读可执行文件旁的 .env，允许其中覆盖 DATA_DIR / PORT / ALLOWED_HOSTS。
     try:
         from rustdesk_server_api.env import load_env_file
@@ -172,6 +193,14 @@ def _prepare_environment(home: Path) -> Path:
             pass
         for sub in ("db", "records", "logs"):
             (data_dir / sub).mkdir(parents=True, exist_ok=True)
+            try:
+                (data_dir / sub).chmod(0o700)
+            except OSError:
+                pass
+        try:
+            data_dir.chmod(0o700)
+        except OSError:
+            pass
     except OSError as exc:
         raise SystemExit(
             f"[rustdesk-api] 无法创建数据目录 {data_dir} 或密钥目录 {secrets_dir}：{exc}\n"
@@ -191,22 +220,26 @@ def _prepare_environment(home: Path) -> Path:
         key = _read_or_create_secret(key_file, lambda: secrets.token_urlsafe(50))
         os.environ["SECRET_KEY"] = key
 
+    old_keys_file = secrets_dir / "encryption_old_keys"
     if not os.environ.get("SECRET_ENCRYPTION_KEY"):
         encryption_file = secrets_dir / "encryption_key"
         encryption_existed = encryption_file.exists()
         encryption_key = _read_or_create_secret(encryption_file, lambda: secrets.token_urlsafe(50))
         os.environ["SECRET_ENCRYPTION_KEY"] = encryption_key
         if not encryption_existed:
-            # 旧版未单独配置加密密钥时由 SECRET_KEY 派生；把旧值加入轮换列表，
-            # 否则升级后数据库中已有的 v2 密文会无法解密。
+            # 旧版未单独配置加密密钥时由 SECRET_KEY 派生；把旧值写入轮换列表并落盘，
+            # 否则升级后的下一次重启会丢失旧密钥，已有的 v2 密文无法解密。
             previous = os.environ.get("SECRET_KEY", "")
             if previous and previous != encryption_key:
-                old_keys = [
-                    item.strip() for item in os.environ.get("SECRET_ENCRYPTION_OLD_KEYS", "").split(",") if item.strip()
-                ]
-                if previous not in old_keys:
-                    old_keys.append(previous)
-                os.environ["SECRET_ENCRYPTION_OLD_KEYS"] = ",".join(old_keys)
+                _append_old_key(old_keys_file, previous)
+    old_keys = [item.strip() for item in os.environ.get("SECRET_ENCRYPTION_OLD_KEYS", "").split(",") if item.strip()]
+    for key in _read_old_keys(old_keys_file):
+        if key not in old_keys:
+            old_keys.append(key)
+    current_key = os.environ.get("SECRET_ENCRYPTION_KEY", "")
+    old_keys = [key for key in old_keys if key and key != current_key]
+    if old_keys:
+        os.environ["SECRET_ENCRYPTION_OLD_KEYS"] = ",".join(old_keys)
 
     # 首次初始化需要部署密钥，避免同一局域网内他人抢先创建管理员。
     if not os.environ.get("WEB_SETUP_TOKEN"):
@@ -294,7 +327,10 @@ def main() -> int:
                 pass
             os.environ.pop("WEB_SETUP_TOKEN", None)
         if needs_setup:
-            lines.append(f"  初始化密钥：      {os.environ.get('WEB_SETUP_TOKEN', '')}")
+            # 只显示密钥文件位置，不把部署密钥打到终端/日志里。
+            lines.append(
+                f"  初始化密钥文件：  {Path(os.environ['DATA_DIR']) / 'setup_token'}（首次创建管理员时使用，勿外传）"
+            )
         lines += [
             f"  健康检查：        http://127.0.0.1:{port}/api/health",
             f"  数据目录：        {os.environ['DATA_DIR']}",

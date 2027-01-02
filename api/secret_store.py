@@ -77,8 +77,25 @@ def _legacy_materials() -> list[str]:
     return materials
 
 
+def _ciphertext_body(token: str) -> bool:
+    return bool(token) and all(ch.isascii() and (ch.isalnum() or ch in "-_=") for ch in token)
+
+
 def is_encrypted(value):
-    return isinstance(value, str) and value.startswith(ENCRYPTED_PREFIX)
+    """严格识别合法 v1/v2 密文；恰好以 enc:v 开头的普通文本仍是明文。"""
+    if not isinstance(value, str):
+        return False
+    if value.startswith(LEGACY_PREFIX):
+        return _ciphertext_body(value[len(LEGACY_PREFIX) :])
+    if value.startswith(PREFIX):
+        kid, sep, token = value[len(PREFIX) :].partition(":")
+        return (
+            bool(sep)
+            and len(kid) == _KID_LENGTH
+            and all(c in "0123456789abcdefABCDEF" for c in kid)
+            and _ciphertext_body(token)
+        )
+    return False
 
 
 def needs_rotation(value):
@@ -87,8 +104,6 @@ def needs_rotation(value):
     if not text:
         return False
     if not is_encrypted(text) or text.startswith(LEGACY_PREFIX):
-        return True
-    if not text.startswith(PREFIX):
         return True
     kid = text[len(PREFIX) :].partition(":")[0]
     return kid != _kid(_current_material())
@@ -134,9 +149,7 @@ def decrypt_secret(value):
         return text
     if text.startswith(LEGACY_PREFIX):
         return _decrypt_legacy(text[len(LEGACY_PREFIX) :])
-    if text.startswith(PREFIX):
-        return _decrypt_v2(text[len(PREFIX) :])
-    raise SecretStoreError("unsupported encrypted secret version")
+    return _decrypt_v2(text[len(PREFIX) :])
 
 
 def rotate_secret(value):

@@ -5,6 +5,25 @@ from django.http import HttpResponse
 from api import throttle
 
 
+class TrustedProxyProtoMiddleware:
+    """只在直连对端属于可信代理网段时保留 X-Forwarded-Proto。
+
+    后端端口若被绕过反向代理直连，客户端伪造 X-Forwarded-Proto: https 就能让
+    request.is_secure() 变真，从而跳过 SECURE_SSL_REDIRECT 并触发 HSTS。
+    必须排在 SecurityMiddleware 之前（SSL 跳转读的就是 request.is_secure()）。
+    """
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        if "HTTP_X_FORWARDED_PROTO" in request.META and not throttle.is_trusted_proxy(
+            request.META.get("REMOTE_ADDR", "")
+        ):
+            request.META.pop("HTTP_X_FORWARDED_PROTO", None)
+        return self.get_response(request)
+
+
 class AdminLoginThrottleMiddleware:
     """给 Django Admin 登录加上与客户端/控制台一致的失败节流。
 

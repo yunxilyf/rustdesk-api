@@ -15,7 +15,8 @@ from django.http import HttpResponse, JsonResponse
 from django.utils import timezone
 from django.utils.translation import gettext as _
 
-from api.client_auth import authenticate_client
+from api import jsonutil
+from api.client_auth import authenticate_client, renewal_expires_at
 from api.models import (
     AddressBook,
     AddressBookPeer,
@@ -51,9 +52,8 @@ def login(request):
         result["error"] = _("请求方式错误！请使用POST方式。")
         return JsonResponse(result)
 
-    try:
-        data = json.loads(request.body.decode() or "{}")
-    except (ValueError, UnicodeDecodeError):
+    data, valid = jsonutil.loads(request.body)
+    if not valid:
         return JsonResponse({"error": _("请求体不是合法的 JSON")}, status=400)
     if not isinstance(data, dict):
         return JsonResponse({"error": _("请求体格式错误")}, status=400)
@@ -171,17 +171,18 @@ def ab(request):
         }
         return JsonResponse({"updated_at": datetime.datetime.now(), "data": json.dumps(data)})
 
-    try:
-        postdata = json.loads(request.body.decode() or "{}")
-    except (ValueError, UnicodeDecodeError):
+    postdata, valid = jsonutil.loads(request.body)
+    if not valid:
         return JsonResponse({"error": _("请求体不是合法的 JSON")}, status=400)
     if not isinstance(postdata, dict):
         return JsonResponse({"error": _("请求体格式错误")}, status=400)
     data = postdata.get("data", "")
-    try:
-        data = {} if not data else json.loads(data)
-    except (ValueError, TypeError):
-        return JsonResponse({"error": _("data 字段不是合法的 JSON")}, status=400)
+    if data:
+        data, valid = jsonutil.loads(data)
+        if not valid:
+            return JsonResponse({"error": _("data 字段不是合法的 JSON")}, status=400)
+    else:
+        data = {}
     if not isinstance(data, dict):
         return JsonResponse({"error": _("data 字段格式错误")}, status=400)
 
@@ -241,12 +242,8 @@ def sysinfo(request):
     if _rate_limited("sysinfo", request, "SYSTEMINFO_RATE_LIMIT", 300):
         return HttpResponse("TOO_MANY_REQUESTS", status=429)
 
-    try:
-        postdata = json.loads(request.body.decode() or "{}")
-    except ValueError:
-        return HttpResponse("ID_NOT_FOUND", content_type="text/plain")
-
-    if not isinstance(postdata, dict):
+    postdata = jsonutil.parse_object(request.body)
+    if postdata is None:
         return HttpResponse("ID_NOT_FOUND", content_type="text/plain")
     rid = str(postdata.get("id") or "").strip()
     uuid = str(postdata.get("uuid") or "").strip()
@@ -391,9 +388,8 @@ def heartbeat(request):
         return HttpResponse(status=405)
     if _rate_limited("heartbeat", request, "HEARTBEAT_RATE_LIMIT", 600):
         return JsonResponse({"error": _("请求过于频繁，请稍后再试")}, status=429)
-    try:
-        postdata = json.loads(request.body.decode() or "{}")
-    except (ValueError, UnicodeDecodeError):
+    postdata, valid = jsonutil.loads(request.body)
+    if not valid:
         return JsonResponse({"error": _("请求体不是合法的 JSON")}, status=400)
     if not isinstance(postdata, dict):
         return JsonResponse({"error": _("请求体格式错误")}, status=400)
@@ -417,13 +413,18 @@ def heartbeat(request):
         renew_before = now + datetime.timedelta(seconds=settings.HEARTBEAT_TOKEN_REFRESH_SECONDS)
         owner_uid = RustDeskPeer.objects.filter(rid=rid).values_list("uid", flat=True).first()
         if owner_uid:
-            RustDeskToken.objects.filter(
+            # 心跳续期同样受绝对有效期约束（滑动续期不超过签发时间 + TOKEN_ABSOLUTE_TTL_SECONDS）。
+            candidates = RustDeskToken.objects.filter(
                 uid=owner_uid,
                 rid=rid,
                 uuid=uuid,
                 expires_at__gt=now,
                 expires_at__lt=renew_before,
-            ).update(expires_at=now + datetime.timedelta(seconds=settings.TOKEN_TTL_SECONDS))
+            ).values_list("pk", "expires_at", "create_time")[:5]
+            for pk, exp, created in list(candidates):
+                new_exp = renewal_expires_at(now, created)
+                if new_exp is not None:
+                    RustDeskToken.objects.filter(pk=pk, expires_at=exp).update(expires_at=new_exp)
 
     authenticate_client(request)
     return JsonResponse({"data": _("在线")})
@@ -435,11 +436,8 @@ def audit(request, kind=None):
         return HttpResponse(status=405)
     if _rate_limited("audit", request, "AUDIT_RATE_LIMIT", 300):
         return JsonResponse({"error": _("请求过于频繁，请稍后再试")}, status=429)
-    try:
-        postdata = json.loads(request.body.decode() or "{}")
-    except ValueError:
-        return JsonResponse({"error": _("数据格式错误")}, status=400)
-    if not isinstance(postdata, dict):
+    postdata = jsonutil.parse_object(request.body)
+    if postdata is None:
         return JsonResponse({"error": _("数据格式错误")}, status=400)
     rid = str(postdata.get("id") or "").strip()
     uuid = str(postdata.get("uuid") or "").strip()
@@ -550,9 +548,8 @@ def audit_note(request):
     token, user = authenticate_client(request)
     if user is None:
         return views_pro._unauthorized()
-    try:
-        postdata = json.loads(request.body.decode() or "{}")
-    except (ValueError, UnicodeDecodeError):
+    postdata, valid = jsonutil.loads(request.body)
+    if not valid:
         return JsonResponse({"error": _("请求体不是合法的 JSON")}, status=400)
     if not isinstance(postdata, dict):
         return JsonResponse({"error": _("请求体格式错误")}, status=400)

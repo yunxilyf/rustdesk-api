@@ -8,7 +8,7 @@
 #   5. docker compose up -d
 services:
   migrate:
-    image: ghcr.io/yunxilyf/rustdesk-api:1.2.6
+    image: ghcr.io/yunxilyf/rustdesk-api:2.0.0
     entrypoint: ["python", "manage.py", "migrate", "--noinput"]
     env_file:
       - .env
@@ -21,7 +21,7 @@ services:
     restart: "no"
 
   rustdesk-api:
-    image: ghcr.io/yunxilyf/rustdesk-api:1.2.6
+    image: ghcr.io/yunxilyf/rustdesk-api:2.0.0
     container_name: rustdeskapi
     restart: unless-stopped
     depends_on:

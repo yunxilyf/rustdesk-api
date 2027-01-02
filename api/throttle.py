@@ -62,6 +62,11 @@ def _valid_ip(value):
         return None
 
 
+def is_trusted_proxy(remote):
+    """直连对端是否属于可信代理网段；X-Forwarded-For 与 X-Forwarded-Proto 共用同一判定。"""
+    return _trusted_remote(remote)
+
+
 def _client_ip(request):
     """取客户端真实 IP；按可信代理层数从 X-Forwarded-For 右侧剥离。
 

@@ -27,7 +27,7 @@ from django.utils import timezone
 from django.utils.translation import gettext as _
 
 from . import addressbook_service as ab_service
-from . import client_auth, oauth, oidc, secret_store, throttle
+from . import client_auth, jsonutil, oauth, oidc, secret_store, throttle
 from .client_auth import authenticate_client as _auth
 from .models import (
     AddressBook,
@@ -767,10 +767,7 @@ def peers_online(request):
     token, user = _auth(request)
     if user is None:
         return _unauthorized()
-    try:
-        payload = json.loads(request.body or b"{}")
-    except (TypeError, ValueError):
-        payload = {}
+    payload = jsonutil.parse_object(request.body) or {}
     ids = payload.get("ids") if isinstance(payload, dict) else None
     if not isinstance(ids, list):
         ids = []
@@ -992,9 +989,8 @@ def oidc_auth(request):
     providers = oauth.providers()
     if not providers:
         return JsonResponse({"error": _("未配置 OIDC 登录")})
-    try:
-        data = json.loads(request.body.decode() or "{}")
-    except ValueError:
+    data, valid = jsonutil.loads(request.body)
+    if not valid:
         return JsonResponse({"error": _("请求体不是合法的 JSON")})
     if not isinstance(data, dict):
         return JsonResponse({"error": _("请求体必须是 JSON 对象")})
@@ -1134,7 +1130,8 @@ def oidc_callback(request):
         row.delete()
         return oidc.render_page("登录失败", "登录请求已过期，请重新发起登录。", 400)
     if request.GET.get("error"):
-        reason = request.GET.get("error_description") or request.GET.get("error")
+        reason = request.GET.get("error", "")
+        logger.warning("OIDC provider error %s: %s", reason, request.GET.get("error_description", "")[:300])
         row.delete()
         return oidc.render_page("登录失败", "身份提供方返回了错误：{}".format(reason), 400)
     if not code:
@@ -1252,8 +1249,10 @@ def health(request):
 
     cache_ok = True
     try:
-        cache.set("health:ping", "1", 5)
-        cache_ok = cache.get("health:ping") == "1"
+        # 健康检查是高频探针：键还在时只读不写，缺失/过期才写一次（TTL 5s）。
+        if cache.get("health:ping") != "1":
+            cache.set("health:ping", "1", 5)
+            cache_ok = cache.get("health:ping") == "1"
     except Exception:
         cache_ok = False
 

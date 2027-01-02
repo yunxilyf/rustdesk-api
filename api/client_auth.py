@@ -73,10 +73,28 @@ def issue_token(user, rid, uuid, expires_at=None, *, token_value=None):
             "username": user.username[: RustDeskToken._meta.get_field("username").max_length],
             "uuid": uuid,
             "expires_at": max(expires, now + timedelta(seconds=1)),
+            # 同一 (uid, rid) 重新签发时重置签发时间，绝对有效期从本次重新登录起算。
+            "create_time": now,
         },
     )
     token.plain_token = value
     return token
+
+
+def renewal_expires_at(now, create_time, *, ttl_seconds=None, absolute_ttl_seconds=None):
+    """滑动续期后的过期时间：不超过「签发时间 + 绝对有效期」。
+
+    返回 None 表示该令牌已达绝对上限，不再续期（按当前 expires_at 自然过期）。
+    """
+    ttl = settings.TOKEN_TTL_SECONDS if ttl_seconds is None else ttl_seconds
+    absolute_ttl = settings.TOKEN_ABSOLUTE_TTL_SECONDS if absolute_ttl_seconds is None else absolute_ttl_seconds
+    candidate = now + timedelta(seconds=max(1, ttl))
+    if absolute_ttl <= 0 or create_time is None:
+        return candidate
+    cap = create_time + timedelta(seconds=absolute_ttl)
+    if now >= cap:
+        return None
+    return min(candidate, cap)
 
 
 def authenticate_client(request, *, renew=True):
@@ -104,9 +122,9 @@ def authenticate_client(request, *, renew=True):
 
     renew_before = now + timedelta(seconds=settings.HEARTBEAT_TOKEN_REFRESH_SECONDS)
     if renew and token.uuid != WEB_TOKEN_UUID and token.expires_at is not None and token.expires_at < renew_before:
-        # 绑定读取时的 expires_at，避免管理员在两步之间把令牌改为过期后被续回。
-        RustDeskToken.objects.filter(pk=token.pk, expires_at=token.expires_at).update(
-            expires_at=now + timedelta(seconds=settings.TOKEN_TTL_SECONDS)
-        )
+        new_expires = renewal_expires_at(now, token.create_time)
+        if new_expires is not None:
+            # 绑定读取时的 expires_at，避免管理员在两步之间把令牌改为过期后被续回。
+            RustDeskToken.objects.filter(pk=token.pk, expires_at=token.expires_at).update(expires_at=new_expires)
     token.plain_token = value
     return token, user
