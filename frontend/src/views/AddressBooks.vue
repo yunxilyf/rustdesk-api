@@ -85,7 +85,7 @@
         </template>
       </div>
 
-      <div class="panel">
+      <div ref="detailRef" class="panel">
         <template v-if="currentBook">
           <div class="panel-head">
             <div>
@@ -420,7 +420,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { MessagePlugin } from 'tdesign-vue-next'
 import { api } from '../api'
 import { store } from '../store'
@@ -448,6 +448,21 @@ const TAG_COLOR_DEFS = [
 const tagColors = computed(() => TAG_COLOR_DEFS.map((c) => ({ ...c, label: t(`addressbooks.colors.${c.key}`) })))
 const DEFAULT_TAG_COLOR = TAG_COLOR_DEFS[2].value
 const isAdmin = computed(() => !!store.user?.is_admin)
+const narrow = ref(false)
+let narrowMq = null
+function syncNarrow(e) {
+  narrow.value = e.matches
+}
+onMounted(() => {
+  narrowMq = window.matchMedia('(max-width: 1380px)')
+  syncNarrow(narrowMq)
+  narrowMq.addEventListener('change', syncNarrow)
+})
+onBeforeUnmount(() => {
+  narrowMq?.removeEventListener('change', syncNarrow)
+})
+
+const detailRef = ref(null)
 
 const books = ref([])
 const bookFilter = ref('')
@@ -568,6 +583,10 @@ async function selectBook(book) {
   currentGuid.value = book.guid
   tab.value = 'peers'
   await Promise.all([loadPeers(), loadTags()])
+  if (narrow.value) {
+    await nextTick()
+    detailRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
 }
 
 async function refreshAll() {

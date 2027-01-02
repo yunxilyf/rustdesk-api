@@ -1,13 +1,13 @@
 <template>
   <t-layout class="app-layout">
     <t-aside class="app-aside" :width="collapsed ? '68px' : '236px'">
-      <div class="brand" :class="{ 'is-collapsed': collapsed }" @click="router.push('/dashboard')">
+      <router-link class="brand" :class="{ 'is-collapsed': collapsed }" to="/dashboard">
         <img class="brand-mark" :src="logo" alt="RustDesk" />
         <div v-if="!collapsed" class="brand-text">
           <div class="brand-name">RustDesk</div>
           <div class="brand-sub">{{ t('app.brandSub') }}</div>
         </div>
-      </div>
+      </router-link>
 
       <t-menu
         v-model="active"
@@ -104,7 +104,13 @@
           <t-tag v-else theme="default" variant="light" size="small" class="role-tag">{{ t('common.user') }}</t-tag>
 
           <t-dropdown :options="userOptions" trigger="click" @click="onUserAction">
-            <button type="button" class="user-chip">
+            <button
+              type="button"
+              class="user-chip"
+              :aria-label="displayName"
+              :title="displayName"
+              aria-haspopup="menu"
+            >
               <UserAvatar :name="displayName" :size="26" />
               <span class="user-name">{{ displayName }}</span>
               <t-icon name="chevron-down" size="15px" class="muted" />
@@ -124,13 +130,13 @@
 
     <t-drawer v-model:visible="mobileNavOpen" placement="left" size="256px" :header="false" :footer="false">
       <div class="mobile-drawer-body">
-        <div class="brand" @click="onMobileNav('/dashboard')">
+        <button type="button" class="brand" @click="onMobileNav('/dashboard')">
           <img class="brand-mark" :src="logo" alt="RustDesk" />
           <div class="brand-text">
             <div class="brand-name">RustDesk</div>
             <div class="brand-sub">{{ t('app.brandSub') }}</div>
           </div>
-        </div>
+        </button>
         <t-menu
           v-if="mobileNavOpen"
           :value="active"
@@ -374,6 +380,18 @@ async function onUserAction({ value }) {
   user-select: none;
   border-bottom: 1px solid var(--app-border);
   height: 58px;
+  width: 100%;
+  box-sizing: border-box;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  text-decoration: none;
+}
+
+.brand:focus-visible {
+  outline: 2px solid var(--td-brand-color, #1868f2);
+  outline-offset: -2px;
 }
 
 .brand.is-collapsed {

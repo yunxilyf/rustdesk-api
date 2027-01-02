@@ -147,7 +147,9 @@
                   <span v-if="dev.os" class="online-item-os" :title="dev.os">· {{ dev.os }}</span>
                 </div>
               </div>
-              <t-tag v-if="dev.owner" variant="light" size="small">{{ dev.owner }}</t-tag>
+              <span v-if="dev.owner" class="online-item-owner" :title="dev.owner">
+                <t-tag variant="light" size="small">{{ dev.owner }}</t-tag>
+              </span>
             </div>
           </div>
           <div v-else-if="!onlineError" class="empty-state">

@@ -122,7 +122,7 @@
                       </div>
                     </template>
 
-                    <t-form label-width="116px">
+                    <t-form :label-width="narrow ? 'auto' : '116px'" :label-position="narrow ? 'top' : 'left'">
                       <div class="oidc-grid">
                         <t-form-item :label="t('settings.fieldType')">
                           <t-select v-model="p.type" :options="oauthTypes" class="full-width" @change="() => syncOpFromType(p)" />
@@ -269,7 +269,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { DialogPlugin, MessagePlugin } from 'tdesign-vue-next'
 import { api } from '../api'
@@ -281,6 +281,19 @@ import StatusDot from '../components/StatusDot.vue'
 
 const user = computed(() => store.user)
 const router = useRouter()
+const narrow = ref(false)
+let narrowMq = null
+function syncNarrow(e) {
+  narrow.value = e.matches
+}
+onMounted(() => {
+  narrowMq = window.matchMedia('(max-width: 600px)')
+  syncNarrow(narrowMq)
+  narrowMq.addEventListener('change', syncNarrow)
+})
+onBeforeUnmount(() => {
+  narrowMq?.removeEventListener('change', syncNarrow)
+})
 const activeTab = ref('account')
 const saving = ref(false)
 const savingProfile = ref(false)

@@ -207,7 +207,7 @@ const memberColumns = computed(() => [
   { colKey: 'rid', title: t('groups.colRid'), width: 170 },
   { colKey: 'alias', title: t('groups.colAlias'), ellipsis: true },
   { colKey: 'hostname', title: t('groups.colHostname'), ellipsis: true },
-  { colKey: 'op', title: t('common.actions'), width: 84 },
+  { colKey: 'op', title: t('common.actions'), width: 84, fixed: 'right' },
 ])
 
 async function openMembers(row) {
