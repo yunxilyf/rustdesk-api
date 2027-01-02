@@ -1,0 +1,161 @@
+name: standalone-rust
+
+# Rust 版独立包：与 standalone.yml 产出的目录结构、可执行文件名、压缩包命名规则对齐，
+# 只是归档名多一个 -rust 后缀，方便与 Python 版并排发布、原地替换。
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: standalone-rust-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build-rust-${{ matrix.artifact }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            artifact: linux-x86_64
+          - os: windows-2022
+            artifact: windows-x64
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+
+      - name: Verify version.py matches release tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          APP_VER="$(python -c 'import version; print(version.APP_VERSION)')"
+          if [ "$APP_VER" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::Release tag ${GITHUB_REF_NAME} does not match version.py (${APP_VER})"
+            exit 1
+          fi
+          echo "Verified version.py == ${APP_VER}"
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: "22.23.2"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build console
+        shell: bash
+        run: |
+          npm ci --prefix frontend
+          npm run build --prefix frontend
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo --version
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
+
+      - name: Unit tests
+        shell: bash
+        run: cargo test --locked --manifest-path rust/Cargo.toml
+
+      - name: Build standalone bundle
+        shell: bash
+        run: python rust/deploy/package.py
+
+      - name: Smoke test packaged directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p smoke && cd smoke
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            OPEN_BROWSER=0 ../rust/dist/rustdesk-api-server/rustdesk-api-server.exe &
+          else
+            OPEN_BROWSER=0 ../rust/dist/rustdesk-api-server/rustdesk-api-server &
+          fi
+          pid=$!
+          cleanup() {
+            kill "$pid" 2>/dev/null || taskkill //F //IM rustdesk-api-server.exe 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          for i in $(seq 1 40); do
+            if curl -fsS "http://127.0.0.1:21114/api/health" > health.json 2>/dev/null; then
+              cat health.json
+              echo
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS "http://127.0.0.1:21114/api/health"
+          echo
+          curl -fsS -o /dev/null "http://127.0.0.1:21114/console/"
+          test -f ../rust/dist/rustdesk-api-server/data/webroot/web/index.html
+          if [ "${{ runner.os }}" != "Windows" ]; then
+            BAD_PERMS="$(find ../rust/dist/rustdesk-api-server/data/webroot/web -perm /002)"
+            if [ -n "$BAD_PERMS" ]; then
+              echo "::error::World-writable files in unpacked webroot: $BAD_PERMS"
+              exit 1
+            fi
+          fi
+          web_code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:21114/web/)"
+          web_loc="$(curl -s -o /dev/null -w '%{redirect_url}' http://127.0.0.1:21114/web/)"
+          test "$web_code" = "302"
+          case "$web_loc" in
+            */console/?next=/web/) ;;
+            *) echo "Unexpected /web/ redirect: $web_loc"; exit 1 ;;
+          esac
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:21114/web/rd-config.js)" = "401"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:21114/api/webclient/auth)" = "401"
+
+      - name: Dump logs on failure
+        if: failure()
+        shell: bash
+        run: tail -100 rust/dist/rustdesk-api-server/data/logs/app.log || true
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rustdesk-api-server-rust-${{ matrix.artifact }}
+          path: |
+            rust/dist/rustdesk-api-server-*-${{ matrix.artifact }}-rust.*
+          if-no-files-found: error
+
+  release:
+    name: attach-release-assets
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Show artifacts
+        run: ls -lh artifacts
+
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: artifacts/*
+          fail_on_unmatched_files: true

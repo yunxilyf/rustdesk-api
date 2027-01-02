@@ -1,0 +1,42 @@
+[package]
+name = "rustdesk-api"
+version = "2.0.0"
+edition = "2021"
+
+[dependencies]
+axum = { version = "0.8", features = ["macros"] }
+tower = { version = "0.5", features = ["util"] }
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["fs"] }
+r2d2 = "0.8"
+r2d2_sqlite = { version = "0.39", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+time = { version = "0.3", features = ["macros", "parsing", "formatting"] }
+sha2 = "0.10"
+sha1 = "0.10"
+hmac = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc", "block-padding"] }
+base64 = "0.22"
+rand = "0.8"
+hex = "0.4"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
+flate2 = "1"
+tar = "0.4"
+
+[features]
+default = []
+# 独立运行版（对应 deploy/standalone.py 的 PyInstaller 打包版）：
+# 启动时自动准备 data/ 与 secrets/，并把随包的网页远控解压到 data/webroot/web。
+standalone = []
+
+[profile.dev]
+opt-level = 2
+debug = 0
+
+[profile.release]
+opt-level = 3

@@ -46,6 +46,10 @@ venv/
 /dist-/
 /dist_py38/
 
+# Rust build output
+/rust/target/
+/rust/dist/
+
 # Frontend and Django static build output
 node_modules/
 /frontend/dist/

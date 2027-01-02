@@ -30,3 +30,8 @@ static/
 smoke-report.json
 dist/
 build/
+# Rust 版构建：schema 由 include_str! 编进二进制，需放行被 **/*.sql 排除的 schema_v1.sql；
+# target/dist 不进上下文（Dockerfile 只复制 Cargo.toml/Cargo.lock/src/schema_v1.sql/common_passwords.txt）。
+!rust/schema_v1.sql
+rust/target/
+rust/dist/
