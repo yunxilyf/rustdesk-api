@@ -1,13 +1,15 @@
 # 第三方登录（OIDC / Google / GitHub）
 
+> Python 与 Rust 两种后端实现的行为一致（同样的端点、Provider 配置与安全校验），见 `docs/rust_rewrite_plan.md`。
+
 服务端支持**多种第三方登录方式并存**：可以是任意标准 OIDC 提供方（Keycloak、Authentik、
-Microsoft Entra ID、Okta、Auth0 等），也可以直接接 Google 或 GitHub。客户端登录页会把
-所有启用的方式渲染成并列按钮；点击后浏览器打开提供方的登录页，认证完成后自动回到客户端。
+Microsoft Entra ID、Okta、Auth0 等），也可以直接接 Google 或 GitHub。控制台登录页会列出所有启用且配置完整的提供方；客户端登录页只有在 `OIDC_CLIENT_FLOW=1`（默认 0）时才
+把所有启用的方式渲染成并列按钮（默认 `/api/login-options` 返回 `[]`）；点击后浏览器打开提供方的登录页，认证完成后自动回到客户端。
 
 | 类型 | 协议 | 需要 Issuer | 说明 |
 |---|---|---|---|
 | `oidc` | OIDC 授权码 + PKCE | 是 | 任意兼容 OIDC 的 IdP，走 discovery |
-| `google` | OIDC 授权码 + PKCE | 否（默认 `https://accounts.google.com`） | Google Workspace / 个人 Google 账号 |
+| `google` | OIDC 授权码 + PKCE | 是（保存时必填；代码内默认值 `https://accounts.google.com`） | Google Workspace / 个人 Google 账号 |
 | `github` | OAuth2 授权码 | 否 | GitHub 不是标准 OIDC，服务端直接调 GitHub API 取用户信息 |
 
 ## 1. 在提供方创建客户端
@@ -52,7 +54,7 @@ https://<你的 API 域名>/api/oidc/callback
 
 保存是**整表同步**：提交列表里没有的登录方式会被删除；每张卡片右上角的开关控制该方式是否启用。
 
-保存后立即生效，客户端重新打开登录框时 `GET /api/login-options` 返回：
+保存后立即生效。需 `OIDC_CLIENT_FLOW=1`（默认 0 时返回 `[]`，客户端登录页不显示按钮）；开启后客户端重新打开登录框时 `GET /api/login-options` 返回：
 
 ```json
 ["common-oidc/[{\"name\":\"公司 SSO\"},{\"name\":\"GitHub\"}]", "oidc/company", "oidc/github"]
@@ -64,7 +66,7 @@ https://<你的 API 域名>/api/oidc/callback
 
 > 服务端解析 `op` 时先按标识精确匹配，再按**按钮名称**唯一匹配，所以按钮名称可以起中文名。
 
-回调地址优先读 `OIDC_REDIRECT_URI`；未设置时按客户端上报的 API 域名拼接。生产环境建议显式设置，
+回调地址优先读 `OIDC_REDIRECT_URI`；未设置时按当前请求的协议与 Host（或反向代理传入的 Host）拼接（不接受客户端上报的域名）；控制台展示的回调地址另按 `HTTPS`/`BEHIND_PROXY` 或请求 Host 推断。生产环境建议显式设置，
 避免反向代理改写 Host 导致控制台提示与实际回调不一致。
 
 ### 用环境变量配置单一 IdP（兼容旧部署）
@@ -77,7 +79,7 @@ OIDC_CLIENT_ID=rustdesk-api
 OIDC_CLIENT_SECRET=your-client-secret
 OIDC_BUTTON_LABEL=公司 SSO
 OIDC_SCOPES=openid profile email
-# 固定回调地址（不填则用客户端上报的 API 域名拼接）
+# 固定回调地址（不填则按当前请求的协议与 Host 拼接）
 # OIDC_REDIRECT_URI=https://rustdeskapi.example.com/api/oidc/callback
 # 是否自动创建本地账号（默认 true）
 # OIDC_AUTO_CREATE=1
@@ -85,7 +87,7 @@ OIDC_SCOPES=openid profile email
 
 ## 3. 账号映射
 
-- 每个第三方身份记录在 `UserOauth`（`op` + `openid` 唯一），一个本地账号可绑定多个提供方；
+- 每个第三方身份记录在 `UserOauth`（`op` + `oauth_type` + `issuer` + `openid` 唯一），一个本地账号可绑定多个提供方；
 - `openid` 取提供方的稳定主体标识：OIDC/Google 是 `sub`，GitHub 是用户数字 `id`；
 - 用户名依次取 `OIDC_USERNAME_CLAIM`（默认 `preferred_username`）、`email`、`name`、`sub`，
   去掉邮箱域名并过滤非法字符；重复时自动加 `-1`、`-2` 后缀；
@@ -94,8 +96,7 @@ OIDC_SCOPES=openid profile email
   管理员关闭注册后，任何第三方授权都只能登录已绑定/已存在的账号；
 - 本地账号没有可验证的邮箱状态，因此**不会**按同邮箱自动关联已有本地账号；未绑定主体时只能自动创建新账号，或由管理员先完成绑定；
 - 邮箱**未**通过验证时不会把该邮箱写进账号资料；
-- 历史单 IdP 部署里写在 `UserProfile.oidc_subject` 的主体仍可命中并自动补一条绑定记录；
-  已绑定其他主体时会拒绝登录而不是静默改绑。
+- 历史单 IdP 部署里写在 `UserProfile.oidc_subject` 的主体仍可命中并自动补一条绑定记录。
 
 ### 控制台登录
 
@@ -107,7 +108,7 @@ OIDC_SCOPES=openid profile email
 2. 提供方回调 `/api/oidc/callback`，服务端先核对 state 与 cookie 是否同源同浏览器，
    再换 token、解析账号（不一致直接 400，避免有人把自己的登录链接发给别人）；
 3. 成功后**建立控制台 Session** 并 302 回 `/console/`（当入口带白名单参数 `next=/web/` 时直接 302 回 `/web/`），删掉这条 `OidcLogin` 并清除 cookie；
-   失败则显示原因（未验证邮箱、账号被禁用、未注册等）。
+   失败则显示具体原因（如账号被禁用、未注册、已关闭自助注册等）；未验证邮箱不会失败，只是不写入账号邮箱。
 
 与客户端流程共用同一份登录方式配置；控制台流程不签发 RustDesk 客户端令牌，
 也不会把 token 回传给浏览器。
@@ -138,15 +139,14 @@ OIDC_SCOPES=openid profile email
 
 | 现象 | 原因 |
 |---|---|
-| 客户端没有第三方按钮 | `login-options` 返回 `[]`：没有任何启用的登录方式，或 `oidc` 缺 issuer / client_id / client_secret |
-| 控制台登录页没有第三方按钮 | 同上；另外确认浏览器能访问 `/api/console/login-options`（它匿名可读，401/403 说明被反向代理拦了） |
+| 客户端没有第三方按钮 | `OIDC_CLIENT_FLOW=0`（默认）时 `login-options` 返回 `[]`；或没有任何启用的登录方式。客户端列表不过滤配置完整性，缺字段会在点击后报错 |
+| 控制台登录页没有第三方按钮 | 没有启用且配置完整的提供方（缺 issuer / client_id / client_secret 会被过滤）；另外确认浏览器能访问 `/api/console/login-options`（它匿名可读，401/403 说明被反向代理拦了） |
 | 提示「登录方式不存在或已停用」 | 客户端回传的 `op` 与标识、按钮名称都不匹配，或该方式被停用/删除 |
 | 浏览器报 `redirect_uri_mismatch` | 提供方登记的回调地址与 `/api/oidc/callback` 不一致（协议/域名/端口都要一致） |
 | 客户端一直等待 | 浏览器没有完成回调，或 `/api/oidc/callback` 无法从公网访问 |
-| 回调页提示「无法完成登录」 | 查看服务端日志：token 交换失败、userinfo 缺 `sub`、或关闭了自动注册 |
+| 回调页提示「无法完成登录」 | 非预期服务端异常（业务失败如 token 交换失败、userinfo 缺 `sub`、关闭自动注册等会直接显示具体原因），查看服务端日志 |
 | 提示「管理员已关闭自助注册」 | 该第三方身份还没有本地账号，需管理员在「用户」页建号并绑定，或临时打开「允许注册」 |
 | 提示「登录请求与当前浏览器不匹配」 | 回调不是在发起登录的那个浏览器里打开的（或 cookie 被清掉），回控制台登录页重新点一次 |
-| 提示「已绑定其他 OIDC 身份」 | 该本地账号已绑定另一个主体，需管理员先解绑 |
 | 登录后没有账号 | 自动注册关闭，且该第三方身份未绑定任何本地账号 |
 
 服务端日志会记录 `OIDC auth start failed` / `OIDC callback rejected` / `OIDC callback failed`

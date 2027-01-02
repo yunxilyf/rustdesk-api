@@ -27,6 +27,7 @@
 - [ ] 配置改动同步 `.env.example` / `README` / `docs/deployment.md`
 - [ ] 未提交密钥、数据库、日志、构建产物、测试文件
 - [ ] 前端改动已 `npm --prefix frontend run build` 并人工确认
+- [ ] 涉及 `rust/`：`cargo fmt --manifest-path rust/Cargo.toml --check`、`cargo clippy --manifest-path rust/Cargo.toml --all-targets --locked -- -D warnings`、`cargo test --manifest-path rust/Cargo.toml --locked` 通过，接口改动与 Python 侧一致
 
 ## 验证方式
 

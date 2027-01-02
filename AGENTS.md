@@ -3,7 +3,8 @@
 本文件是本仓库的**唯一规范入口**。任何人（包括 AI 代理）在改动代码前必须先读本文件；与本文冲突的临时约定一律以本文为准。
 
 - 项目：RustDesk 1.5.x 兼容的 API 服务端 + 多用户管理控制台
-- 后端：Python 3.12+ / Django 6.1 / SQLite（可切 PostgreSQL、MySQL 8.4+）
+- 后端：Python 3.12+ / Django 6.1 / SQLite（可切 PostgreSQL、MySQL 8.4+；PostgreSQL 驱动 `psycopg` 已内置在 Docker 镜像，本地直接安装需另装 `psycopg[binary]`）
+- 可选后端：`rust/` 下是一份与 Python 版接口、数据表、前端兼容的 Rust 实现（axum + rusqlite，仅 SQLite），规范以 Python 版为准，改动接口时必须同步两种实现；说明见 `docs/rust_rewrite_plan.md`
 - 前端：Vue 3 + TDesign Vue Next + Vite，构建产物由服务端以静态文件提供
 - 客户端契约：37 个「方法 + 路径」组合，**不得破坏**（见 `docs/client_api_contract.md`）
 
@@ -48,6 +49,7 @@
 │   └── wsgi.py
 ├── frontend/                   # Vue 3 控制台源码（构建到 static/console）
 ├── deploy/                     # compose、systemd、nginx 模板、entrypoint、install-web、standalone、web 预构建包
+├── rust/                       # Rust 后端（可选实现）：src/、schema_v1.sql、Dockerfile、deploy/package.py
 ├── docs/                       # 契约与部署文档（对外）
 ├── images/                     # README 用截图（仅保留被引用的）
 ├── static/                     # 运行期静态文件（admin/ 与 console/ 均为生成物）
@@ -76,6 +78,14 @@
 
 ---
 
+### Rust 后端（`rust/`）补充
+
+- 构建/校验：`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings`、`cargo test --locked`（在 `rust/` 下运行）；打包用 `python rust/deploy/package.py`，镜像用 `docker build -f rust/Dockerfile .`。
+- 与 Python 版共用 `.env`、`DATA_DIR/db/db.sqlite3`、`static/console/` 与业务表结构（`rust/schema_v1.sql` 对应 `api/migrations`）；`secrets/` 只在 `--features standalone` 的独立包启动时读取/生成，源码直跑需由环境提供 `SECRET_KEY`。新增迁移/字段时两侧都要改。
+- 接口行为以 Python 版为基准：改动任一接口后需保证两侧一致（本地用 `tests/local/dual_run.py` 双跑对比）。
+- 全新库只建 19 张 `api_*` 业务表、`rustdesk_session` 与 `rustdesk_cache`（共 21 张），不再建 Django 遗留表；从 Python 版切换用 `rustdesk-api migrate-legacy` 迁移会话并清理遗留表（见 `docs/rust_rewrite_plan.md` 第 14 节）。
+- Rust 版仅支持 SQLite；缓存默认与 Python 共用 `rustdesk_cache` 表（`CACHE_BACKEND=db`），可切 `locmem`（进程内），不支持 Redis（`CACHE_URL` 配 Redis 启动报错）。新增第三方依赖需更新 `rust/Cargo.lock`（CI 使用 `--locked`）。
+
 ## 3. 客户端 API 契约（硬约束）
 
 - `POST /api/sysinfo` 成功响应必须是**纯文本** `SYSINFO_UPDATED`；`ID_NOT_FOUND` 表示需要重登记流程。
@@ -85,7 +95,7 @@
 - 匿名可访问：`/api/login`、`/api/login-options`、`/api/oidc/*`、`/api/sysinfo`、`/api/sysinfo_ver`、`/api/heartbeat`、`/api/health`；其余客户端接口必须带 `Authorization: Bearer <43 位 token>`。
 - 登录失败按旧客户端契约返回 200 + `{"error": "..."}`；仅限流时返回 429。
 - 设备身份以 `rid` 为准；`uuid` 变化走「窗口 + 待确认 + 管理员确认」流程，不允许静默接管。
-- 令牌有效期 30 天滑动：剩余不足 1 天时，带 Bearer 的请求或匹配 `rid+uuid` 的心跳会续期；已过期不复活。
+- 令牌有效期 30 天滑动：剩余不足 1 天时，带 Bearer 的请求或匹配 `rid+uuid` 的心跳会续期；已过期不复活，且续期不会超过 90 天绝对有效期（`TOKEN_ABSOLUTE_TTL_SECONDS`，两侧一致）。
 
 详细字段、请求体与成功判据见 `docs/client_api_contract.md`。修改契约必须同步该文档与测试。
 
@@ -123,7 +133,7 @@
 | --- | --- | --- |
 | 单元/契约 | `api/tests/` | Django `TestCase`，覆盖客户端 API、控制台 API、安全 |
 | 端到端 | `e2e/` | Playwright 浏览器流程 |
-| 本地脚本 | `tests/local/` | `smoke.py`、`probe_v2.py`、`console_smoke.py`、`seed_demo.py`、`clean_db.py` |
+| 本地脚本 | `tests/local/` | `smoke.py`、`probe_v2.py`、`console_smoke.py`、`seed_demo.py`、`clean_db.py`、`dual_run.py`（Python/Rust 双跑对比）、`standalone_rust.py`（Rust 独立包） |
 | 产物 | `tests/.artifacts/` | 日志与报告，已忽略 |
 
 规则：
@@ -163,6 +173,7 @@
 - [ ] 涉及配置的改动同步了 `.env.example`、`README`、`docs/deployment.md`
 - [ ] 没有提交密钥、日志、数据库、构建产物、测试文件
 - [ ] 前端改动已构建并人工确认页面可用
+- [ ] 涉及 `rust/`：`cargo fmt --manifest-path rust/Cargo.toml --check`、`cargo clippy --manifest-path rust/Cargo.toml --all-targets --locked -- -D warnings`、`cargo test --manifest-path rust/Cargo.toml --locked` 通过，且接口行为与 Python 侧一致（`tests/local/dual_run.py`）
 
 ---
 
