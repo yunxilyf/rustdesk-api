@@ -99,7 +99,17 @@ def archive(ver, art):
     return out, digest
 
 
+def _force_utf8_streams():
+    # Windows CI 控制台默认 cp1252，直接打印中文路径会抛 UnicodeEncodeError。
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+
 def main():
+    _force_utf8_streams()
     skip = "--skip-build" in sys.argv[1:]
     ver, art = version(), artifact()
     if not skip:
